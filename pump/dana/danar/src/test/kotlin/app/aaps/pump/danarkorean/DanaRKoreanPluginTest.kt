@@ -12,10 +12,13 @@ import app.aaps.core.interfaces.pump.PumpRate
 import app.aaps.core.interfaces.pump.PumpSync
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.pump.dana.DanaPump
+import app.aaps.pump.dana.DanaStrings
+import app.aaps.pump.dana.alerts.DanaAlerts
 import app.aaps.pump.dana.database.DanaHistoryDatabase
 import app.aaps.pump.dana.keys.DanaBooleanKey
 import app.aaps.pump.dana.keys.DanaIntNonKey
 import app.aaps.pump.dana.keys.DanaStringNonKey
+import app.aaps.pump.danar.BolusInProgress
 import app.aaps.pump.danarkorean.services.DanaRKoreanExecutionService
 import app.aaps.shared.tests.TestBaseWithProfile
 import com.google.common.truth.Truth.assertThat
@@ -29,9 +32,13 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mock
 import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
+import org.mockito.kotlin.anyVararg
+import org.mockito.kotlin.argThat
 import org.mockito.kotlin.argumentCaptor
+import org.mockito.kotlin.doReturn
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 
@@ -39,6 +46,7 @@ class DanaRKoreanPluginTest : TestBaseWithProfile() {
 
     @Mock lateinit var commandQueue: CommandQueue
     @Mock lateinit var pumpSync: PumpSync
+    @Mock lateinit var danaAlerts: DanaAlerts
     @Mock lateinit var danaHistoryDatabase: DanaHistoryDatabase
 
     lateinit var danaPump: DanaPump
@@ -55,10 +63,11 @@ class DanaRKoreanPluginTest : TestBaseWithProfile() {
         whenever(rh.gs(app.aaps.core.ui.R.string.itmustbepositivevalue)).thenReturn("it must be positive value")
         whenever(rh.gs(app.aaps.core.ui.R.string.limitingbasalratio)).thenReturn("Limiting max basal rate to %1\$.2f U/h because of %2\$s")
         whenever(rh.gs(app.aaps.core.ui.R.string.limitingpercentrate)).thenReturn("Limiting max percent rate to %1\$d%% because of %2\$s")
-        danaPump = DanaPump(aapsLogger, preferences, dateUtil, decimalFormatter, profileStoreProvider)
+        danaPump = DanaPump(aapsLogger, preferences, dateUtil, decimalFormatter)
         danaRPlugin = DanaRKoreanPlugin(
             aapsLogger, rxBus, context, rh, activePlugin, commandQueue, danaPump, dateUtil,
-            pumpSync, preferences, config, notificationManager, danaHistoryDatabase, decimalFormatter, bolusProgressData, pumpEnactResultProvider
+            pumpSync, preferences, config, notificationManager, danaHistoryDatabase, decimalFormatter, bolusProgressData,
+            BolusInProgress(preferences, pumpSync, dateUtil, aapsLogger), pumpEnactResultProvider, danaAlerts
         )
     }
 
@@ -126,10 +135,32 @@ class DanaRKoreanPluginTest : TestBaseWithProfile() {
 
     @Test
     fun failedBolusIsNotEnacted() {
-        whenever(rh.gs(eq(app.aaps.pump.dana.R.string.boluserrorcode), anyOrNull(), anyOrNull(), anyOrNull())).thenReturn("bolus error")
+        doReturn("bolus error").whenever(rh).gs(eq(DanaStrings.boluserrorcode), anyVararg())
         bindBolusService(connectionOk = false, delivered = 0.4)
         val result = runBlocking { danaRPlugin.deliverTreatment(DetailedBolusInfo().apply { insulin = 1.0 }) }
         assertThat(result.success).isFalse()
         assertThat(result.enacted).isFalse()
+    }
+
+    /** A start the pump never answered gave nothing: no record. It was stored as a 0 U bolus. */
+    @Test
+    fun aBolusThePumpDidNotGiveIsNotRecorded() {
+        doReturn("bolus error").whenever(rh).gs(eq(DanaStrings.boluserrorcode), anyVararg())
+        bindBolusService(connectionOk = false, delivered = 0.0)
+
+        runBlocking<Unit> {
+            danaRPlugin.deliverTreatment(DetailedBolusInfo().apply { insulin = 1.0 })
+            verify(pumpSync, never()).syncBolusWithPumpId(any(), any(), anyOrNull(), any(), any(), any())
+        }
+    }
+
+    @Test
+    fun aGivenBolusIsRecordedWithWhatThePumpGave() {
+        bindBolusService(connectionOk = true, delivered = 1.0)
+
+        runBlocking<Unit> {
+            danaRPlugin.deliverTreatment(DetailedBolusInfo().apply { insulin = 1.0 })
+            verify(pumpSync).syncBolusWithPumpId(any(), argThat<PumpInsulin> { cU == 1.0 }, anyOrNull(), any(), eq(PumpType.DANA_R_KOREAN), any())
+        }
     }
 }

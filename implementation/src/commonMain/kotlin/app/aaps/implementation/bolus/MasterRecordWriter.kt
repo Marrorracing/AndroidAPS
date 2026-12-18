@@ -5,6 +5,7 @@ import app.aaps.core.data.model.BS
 import app.aaps.core.data.model.CA
 import app.aaps.core.data.model.CAL
 import app.aaps.core.data.model.EB
+import app.aaps.core.data.model.FD
 import app.aaps.core.data.model.GV
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.PS
@@ -22,6 +23,8 @@ import app.aaps.core.interfaces.InterfacesStrings
 import app.aaps.core.interfaces.bolus.BatchAction
 import app.aaps.core.interfaces.bolus.MasterActionExecutor
 import app.aaps.core.interfaces.calibration.AddEntryResult
+import app.aaps.core.interfaces.calibration.calibrationRange
+import app.aaps.core.interfaces.calibration.isCalibrationPluginActive
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
@@ -30,8 +33,8 @@ import app.aaps.core.interfaces.plugin.ActivePlugin
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileUtil
 import app.aaps.core.interfaces.resources.TextResolver
-import app.aaps.core.interfaces.source.XDripSource
-import app.aaps.core.interfaces.sync.XDripBroadcast
+import app.aaps.core.interfaces.source.CalibrationMode
+import app.aaps.core.interfaces.source.activeBgSourceOrNull
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.interfaces.utils.DecimalFormatter
 import app.aaps.core.interfaces.utils.Translator
@@ -63,8 +66,6 @@ class MasterRecordWriter(
     private val translator: Translator,
     private val activePlugin: ActivePlugin,
     private val uel: UserEntryLogger,
-    private val xDripSource: XDripSource,
-    private val xDripBroadcast: XDripBroadcast,
     private val aapsLogger: AAPSLogger
 ) {
 
@@ -137,6 +138,13 @@ class MasterRecordWriter(
         data class Calibration(val record: CAL) : Stored {
 
             override val timestamp get() = record.timestamp
+            override val isValid get() = record.isValid
+        }
+
+        /** A food has no time of its own: the time it was stored only puts several in order. */
+        data class Food(val record: FD) : Stored {
+
+            override val timestamp get() = record.dateCreated
             override val isValid get() = record.isValid
         }
     }
@@ -222,12 +230,18 @@ class MasterRecordWriter(
         BatchAction.Remove.Kind.GLUCOSE_VALUE           -> lookup(ref, persistenceLayer::getBgReadingById, persistenceLayer::getBgReadingByNSId)?.let { Stored.GlucoseValue(it) }
         BatchAction.Remove.Kind.CALIBRATION             ->
             lookup(ref, persistenceLayer::getCalibrationEntryById, persistenceLayer::getCalibrationEntryByNSId)?.let { Stored.Calibration(it) }
+
+        BatchAction.Remove.Kind.FOOD                    -> findFood(ref)?.let { Stored.Food(it) }
     }
+
+    /** The food list is short, and only valid foods are in it. */
+    private suspend fun findFood(ref: BatchAction.Remove.Ref): FD? =
+        lookup(ref, { id -> persistenceLayer.getFoods().firstOrNull { it.id == id } }, { nsId -> persistenceLayer.getFoods().firstOrNull { it.ids.nightscoutId == nsId } })
 
     private suspend fun <R> lookup(ref: BatchAction.Remove.Ref, byLocalId: suspend (Long) -> R?, byNsId: suspend (String) -> R?): R? =
         ref.localId?.let { byLocalId(it) } ?: ref.nsId?.let { byNsId(it) }
 
-    /** "What: value" and "Date: when" for one record. */
+    /** "What: value" and "Date: when" for one record. A food has no time: its carbs are shown instead. */
     private suspend fun describe(stored: Stored): List<ConfirmationLine> {
         val what = when (stored) {
             is Stored.Bolus                 -> line(CoreUiStrings.configbuilder_insulin, rh.gs(InterfacesStrings.format_insulin_units, stored.record.amount))
@@ -244,6 +258,7 @@ class MasterRecordWriter(
             is Stored.TherapyEvent          -> line(CoreUiStrings.event_type, translator.translate(stored.record.type))
             is Stored.GlucoseValue          -> line(CoreUiStrings.bg_label, profileUtil.fromMgdlToStringWithUnits(stored.record.value))
             is Stored.Calibration           -> line(CoreUiStrings.calibration, profileUtil.fromMgdlToStringWithUnits(stored.record.fingerstickMgdl))
+            is Stored.Food                  -> return foodLines(stored.record.name, stored.record.carbs)
         }
         return listOf(
             ConfirmationLine(ConfirmationRole.PRIMARY, what),
@@ -352,19 +367,85 @@ class MasterRecordWriter(
                     listValues = listOf(ValueWithUnit.fromGlucoseUnit(profileUtil.fromMgdlToUnits(it.fingerstickMgdl), profileUtil.units))
                 )
             }
+
+            is Stored.Food                  -> persistenceLayer.invalidateFood(stored.record.id, Action.FOOD_REMOVED, source)
         }
         aapsLogger.debug(LTag.DATABASE, "Removed ${stored::class.simpleName} at ${stored.timestamp} (source $source)")
     }
 
+    // ----- Food -----
+
+    /** The lines for storing [saves], or the reason they are refused: a food to change that the master does not have. */
+    data class FoodSavePlan(val lines: List<ConfirmationLine>, val refusal: String?)
+
+    suspend fun planFoodSaves(saves: List<BatchAction.FoodSave>): FoodSavePlan {
+        saves.firstOrNull { save -> save.food?.let { findFood(it) == null } == true }?.let { return FoodSavePlan(emptyList(), notHaveFoodText(it)) }
+        return FoodSavePlan(saves.flatMap { foodLines(it.name, it.carbs) }, null)
+    }
+
+    /**
+     * Store [saves]: a new food, or new values for the master's own copy. The fields the screen does not show (the
+     * glycemic index) and the Nightscout id stay. The upload then sends the change to Nightscout, and from there it
+     * reaches every client. A food removed since the prepare is not stored again: [onError] tells the user.
+     */
+    suspend fun saveFoods(saves: List<BatchAction.FoodSave>, source: Sources, onError: (MasterActionExecutor.Failure) -> Unit) {
+        saves.forEach { save ->
+            val stored = save.food?.let { ref -> findFood(ref) ?: return@forEach onError(MasterActionExecutor.Failure(notHaveFoodText(save))) }
+            val food = (stored ?: FD(name = save.name, portion = save.portion, carbs = save.carbs)).copy(
+                isValid = true,
+                name = save.name,
+                category = save.category?.trim()?.ifBlank { null },
+                subCategory = save.subCategory?.trim()?.ifBlank { null },
+                portion = save.portion,
+                unit = save.unit,
+                carbs = save.carbs,
+                fat = save.fat,
+                protein = save.protein,
+                energy = save.energy
+            )
+            persistenceLayer.insertOrUpdateFood(food)
+            uel.log(action = Action.FOOD, source = source, note = save.name)
+        }
+    }
+
+    private fun notHaveFoodText(save: BatchAction.FoodSave): String = rh.gs(CoreUiStrings.food_not_on_master, save.name)
+
+    /** "Food: name" and "Carbs: amount" for one food. */
+    private fun foodLines(name: String, carbs: Int): List<ConfirmationLine> = listOf(
+        ConfirmationLine(ConfirmationRole.PRIMARY, line(CoreUiStrings.food_management, name)),
+        ConfirmationLine(ConfirmationRole.NORMAL, line(InterfacesStrings.carbs, rh.gs(InterfacesStrings.format_carbs, carbs)))
+    )
+
     // ----- Calibration -----
 
-    /** Why the master cannot take a calibration now, or null when it can. Checked on the master's own data. */
-    suspend fun calibrationRefusal(): String? =
-        (activePlugin.activeCalibration.checkPreconditions() as? AddEntryResult.Rejected)?.let { rejectionMessage(it) }
+    /**
+     * Why the master cannot take a calibration now, or null when it can. Checked on the master's own data, by the
+     * BG source's calibration mode: a source that takes calibrations decides itself, a sensor calibrated in its own
+     * app or on the pump takes none from AAPS, and otherwise the calibration plugin decides - when there is one.
+     */
+    suspend fun calibrationRefusal(calibration: BatchAction.Calibration): String? {
+        rangeRefusal(calibration.glucoseMgdl)?.let { return it }
+        val bgSource = activePlugin.activeBgSourceOrNull()
+        return when (bgSource?.calibrationMode) {
+            CalibrationMode.SOURCE  -> bgSource.calibrationRefusal()
+            CalibrationMode.OWN_APP -> rh.gs(CoreUiStrings.cal_reject_in_cgm_app)
+            CalibrationMode.PUMP    -> rh.gs(CoreUiStrings.cal_reject_on_pump)
+            CalibrationMode.AAPS,
+            null                    ->
+                if (!activePlugin.isCalibrationPluginActive()) rh.gs(CoreUiStrings.cal_reject_no_plugin)
+                else (activePlugin.activeCalibration.checkPreconditions() as? AddEntryResult.Rejected)?.let { rejectionMessage(it) }
+        }
+    }
 
-    /** The confirmation line for a calibration. */
-    fun calibrationLine(calibration: BatchAction.Calibration): ConfirmationLine =
-        ConfirmationLine(ConfirmationRole.PRIMARY, line(CoreUiStrings.calibration, profileUtil.fromMgdlToStringWithUnits(calibration.glucoseMgdl)))
+    /** The confirmation lines for a calibration: the value, and the BG source's note when it takes the calibration itself. */
+    fun calibrationLines(calibration: BatchAction.Calibration): List<ConfirmationLine> {
+        val bgSource = activePlugin.activeBgSourceOrNull()
+        val note = bgSource?.takeIf { it.calibrationMode == CalibrationMode.SOURCE }?.calibrationNote()
+        return listOfNotNull(
+            ConfirmationLine(ConfirmationRole.PRIMARY, line(CoreUiStrings.calibration, profileUtil.fromMgdlToStringWithUnits(calibration.glucoseMgdl))),
+            note?.let { ConfirmationLine(ConfirmationRole.INFO, it) }
+        )
+    }
 
     /**
      * Store a calibration on the master, paired with its own latest sensor reading. The conditions are checked
@@ -372,19 +453,65 @@ class MasterRecordWriter(
      */
     suspend fun addCalibration(calibration: BatchAction.Calibration, source: Sources, onError: (MasterActionExecutor.Failure) -> Unit) {
         val value = ValueWithUnit.fromGlucoseUnit(profileUtil.fromMgdlToUnits(calibration.glucoseMgdl), profileUtil.units)
-        when (val result = activePlugin.activeCalibration.addEntry(calibration.glucoseMgdl, dateUtil.now())) {
-            AddEntryResult.Accepted    -> {
-                uel.log(action = Action.CALIBRATION, source = source, value = value)
-                // xDrip, when it is the BG source here, calibrates its own readings too.
-                if (xDripSource.isEnabled()) xDripBroadcast.sendCalibration(profileUtil.fromMgdlToUnits(calibration.glucoseMgdl))
+        rangeRefusal(calibration.glucoseMgdl)?.let { return refuseCalibration(it, value, source, onError) }
+        val bgSource = activePlugin.activeBgSourceOrNull()
+        when (bgSource?.calibrationMode) {
+            // The source passes it on (a CGM driver to the sensor, xDrip by broadcast); the calibration plugin is off
+            CalibrationMode.SOURCE  -> {
+                val refusal = bgSource.calibrate(calibration.glucoseMgdl)
+                if (refusal == null) uel.log(action = Action.CALIBRATION, source = source, value = value)
+                else refuseCalibration(refusal, value, source, onError)
+                return
             }
 
-            is AddEntryResult.Rejected -> {
-                val message = rejectionMessage(result)
-                uel.log(action = Action.CALIBRATION, source = source, note = "rejected: $message", value = value)
-                onError(MasterActionExecutor.Failure(message))
+            // Reached only from a client: the button on this phone opens the vendor app instead
+            CalibrationMode.OWN_APP -> {
+                refuseCalibration(rh.gs(CoreUiStrings.cal_reject_in_cgm_app), value, source, onError)
+                return
+            }
+
+            // Reached only from a client: this phone shows no button, there is nothing AAPS can reach
+            CalibrationMode.PUMP    -> {
+                refuseCalibration(rh.gs(CoreUiStrings.cal_reject_on_pump), value, source, onError)
+                return
+            }
+
+            // The default plugin would take it and store nothing: the calibration would look done and be lost. Reached
+            // by SMS, or from a client whose synced calibration plugin is out of date.
+            CalibrationMode.AAPS,
+            null                    -> if (!activePlugin.isCalibrationPluginActive()) {
+                refuseCalibration(rh.gs(CoreUiStrings.cal_reject_no_plugin), value, source, onError)
+                return
             }
         }
+        when (val result = activePlugin.activeCalibration.addEntry(calibration.glucoseMgdl, dateUtil.now())) {
+            AddEntryResult.Accepted    -> uel.log(action = Action.CALIBRATION, source = source, value = value)
+
+            is AddEntryResult.Rejected -> refuseCalibration(rejectionMessage(result), value, source, onError)
+        }
+    }
+
+    /**
+     * A value outside what the calibration dialog offers ([calibrationRange], in the master's units, narrowed to what a
+     * self-calibrating source takes). The dialog cannot give one; an SMS can ("CAL 100" with mmol/L is 1800 mg/dL), and
+     * so can a client with other units.
+     */
+    private fun rangeRefusal(mgdl: Double): String? {
+        val units = profileUtil.units
+        val range = calibrationRange(units, activePlugin.activeBgSource)
+        // A small margin: the value made the trip units -> mg/dL -> units, and 2.0 must not come back as 1.9999
+        if (profileUtil.fromMgdlToUnits(mgdl) in (range.start - RANGE_MARGIN)..(range.endInclusive + RANGE_MARGIN)) return null
+        return rh.gs(
+            CoreUiStrings.cal_reject_out_of_range,
+            profileUtil.fromMgdlToStringWithUnits(mgdl),
+            profileUtil.fromMgdlToStringWithUnits(profileUtil.convertToMgdl(range.start, units)),
+            profileUtil.fromMgdlToStringWithUnits(profileUtil.convertToMgdl(range.endInclusive, units))
+        )
+    }
+
+    private fun refuseCalibration(message: String, value: ValueWithUnit, source: Sources, onError: (MasterActionExecutor.Failure) -> Unit) {
+        uel.log(action = Action.CALIBRATION, source = source, note = "rejected: $message", value = value)
+        onError(MasterActionExecutor.Failure(message))
     }
 
     private fun rejectionMessage(rejected: AddEntryResult.Rejected): String = when (rejected) {
@@ -410,5 +537,8 @@ class MasterRecordWriter(
 
         /** Up to this many records are listed one by one in the confirmation; more are shown as a count. */
         const val MAX_LISTED = 5
+
+        /** In the user's units: far below one step of the dialog (0.1 mmol/L, 1 mg/dL). */
+        const val RANGE_MARGIN = 0.01
     }
 }

@@ -3,11 +3,13 @@ package app.aaps.implementation.logging
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.L
 import app.aaps.core.interfaces.logging.LTag
+import kotlinx.cinterop.BetaInteropApi
 import kotlinx.cinterop.ExperimentalForeignApi
 import platform.Foundation.NSDate
 import platform.Foundation.NSDocumentDirectory
 import platform.Foundation.NSFileHandle
 import platform.Foundation.NSFileManager
+import platform.Foundation.NSLock
 import platform.Foundation.NSISO8601DateFormatter
 import platform.Foundation.NSLog
 import platform.Foundation.NSSearchPathForDirectoriesInDomains
@@ -35,13 +37,21 @@ import platform.Foundation.writeData
  * Kotlin/Native exposes `os_log_create` and `OS_LOG_DEFAULT` with nothing to call them with.
  * `NSLog` ends up in the same unified log.
  *
+ * ## One writer at a time
+ *
+ * Every line is written under [fileLock], one lock for the whole app. Without it two threads that log at the same
+ * moment both jump to the end of the file and then write, so the second line lands on top of the first: a line came
+ * out as only `ence ends: bg/low`, and a line of the same length can vanish with no trace. On the phone that was about
+ * 20 broken lines in 9.5 hours. The rotation below has the same race. The lock is not per logger, because the crash
+ * handler in `AapsAppHost` builds a logger of its own that writes to the same file.
+ *
  * ## What this does not do yet
  *
  * Rotation is by size and keeps one previous file, so a run cannot fill the device. It does not zip
  * and it does not keep a dated history, which the Android side does - that belongs with whatever
  * ends up sharing logs off the phone, and there is no such path on iOS yet.
  */
-@OptIn(ExperimentalForeignApi::class)
+@OptIn(ExperimentalForeignApi::class, BetaInteropApi::class)
 class AAPSLoggerIos(
     private val fileName: String = "aaps.log",
     private val maxBytes: Long = 5L * 1024 * 1024,
@@ -151,6 +161,16 @@ class AAPSLoggerIos(
 
     private fun appendToFile(line: String) {
         val path = logPath() ?: return
+        fileLock.lock()
+        try {
+            appendLocked(path, line)
+        } finally {
+            fileLock.unlock()
+        }
+    }
+
+    /** Only with [fileLock] held: the end of the file is read and written in one step. */
+    private fun appendLocked(path: String, line: String) {
         val manager = NSFileManager.defaultManager
         rotateIfNeeded(manager, path)
         if (!manager.fileExistsAtPath(path)) {
@@ -188,3 +208,6 @@ class AAPSLoggerIos(
     /** Where the log file is, so the app can offer it for sharing once there is a way to. */
     fun logFileUrl(): NSURL? = logPath()?.let { NSURL.fileURLWithPath(it) }
 }
+
+/** The one lock every [AAPSLoggerIos] writes the log file under. Top level, so the crash handler's logger shares it. */
+private val fileLock = NSLock()

@@ -18,14 +18,14 @@ import app.aaps.di.newRxHelper
 import app.aaps.di.testGraphs
 import app.aaps.helpers.IntegrationWaits
 import app.aaps.helpers.RxHelper
+import app.aaps.helpers.loadTestProfileStore
 import app.aaps.implementation.profile.ProfileFunctionImpl
 import app.aaps.plugins.aps.loop.runningMode.RunningModeExpiryWorker
 import app.aaps.testcategories.ShardB
 import com.google.common.truth.Truth.assertThat
-import kotlinx.coroutines.launch
+import com.google.common.truth.Truth.assertWithMessage
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
-import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.junit.After
@@ -68,8 +68,6 @@ class RunningModeReconcilerIntegrationTest : AapsInstrumentedTest() {
     private lateinit var integrationWaits: IntegrationWaits
     private val loop get() = testGraphs.loop
     private val profileFunction get() = testGraphs.profileFunction
-    private val profileRepository get() = testGraphs.profileRepository
-    private val nsIncomingDataProcessor get() = testGraphs.nsIncomingDataProcessor
     private val pumpSync get() = testGraphs.pumpSync
 
     private val context = ApplicationProvider.getApplicationContext<Context>()
@@ -152,9 +150,10 @@ class RunningModeReconcilerIntegrationTest : AapsInstrumentedTest() {
     @Test
     fun `queue gate allows cancelTempBasal during DISCONNECTED_PUMP`() = runTest(timeout = testTimeout) {
         insertActiveMode(RM.Mode.DISCONNECTED_PUMP, durationMs = T.mins(30).msecs())
-        backgroundScope.launch { commandQueue.cancelTempBasal(enforceNew = true, autoForced = false) }
-        yield()
-        assertThat(commandQueue.size()).isGreaterThan(0)
+        // Wait for the result. The queue runs a command at once, so the queue can be empty again before a look at its size.
+        // A command that the gate refuses ends with success false.
+        val result = commandQueue.cancelTempBasal(enforceNew = true, autoForced = false)
+        assertWithMessage(result.comment).that(result.success).isTrue()
     }
 
     @Test
@@ -394,8 +393,7 @@ class RunningModeReconcilerIntegrationTest : AapsInstrumentedTest() {
             pumpSync.expectedPumpState().profile != null
         ) return
 
-        nsIncomingDataProcessor.processProfile(Json.parseToJsonElement(profileData).jsonObject, true)
-        val store = profileRepository.profile.value ?: error("no profile store after NS import")
+        val store = loadTestProfileStore(Json.parseToJsonElement(profileData).jsonObject)
         val defaultName = store.getDefaultProfileName() ?: error("no default profile name")
         profileFunction.createProfileSwitch(
             profileStore = store,

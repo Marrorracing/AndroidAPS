@@ -6,6 +6,8 @@ import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.rx.AapsSchedulers
 import app.aaps.core.interfaces.utils.Round
 import app.aaps.pump.omnipod.common.bledriver.comm.OmnipodBleManager
+import app.aaps.pump.omnipod.common.bledriver.comm.exceptions.FailedToConnectException
+import app.aaps.pump.omnipod.common.bledriver.comm.session.StopConnecting
 import app.aaps.pump.omnipod.common.bledriver.event.PodEvent
 import app.aaps.pump.omnipod.common.bledriver.pod.command.DeactivateCommand
 import app.aaps.pump.omnipod.common.bledriver.pod.command.GetStatusCommand
@@ -40,6 +42,7 @@ import app.aaps.pump.omnipod.common.bledriver.pod.response.ResponseType
 import app.aaps.pump.omnipod.common.bledriver.pod.response.SetUniqueIdResponse
 import app.aaps.pump.omnipod.common.bledriver.pod.response.VersionResponse
 import app.aaps.pump.omnipod.common.bledriver.pod.state.OmnipodDashPodStateManager
+import app.aaps.pump.omnipod.common.util.PodTimeZone
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -49,10 +52,7 @@ import io.reactivex.rxjava3.core.Observable
 import io.reactivex.rxjava3.functions.Action
 import io.reactivex.rxjava3.functions.Consumer
 import java.time.Duration
-import java.time.ZonedDateTime
 import java.util.Date
-import java.util.EnumSet
-import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.hours
@@ -123,12 +123,20 @@ class OmnipodDashManagerImpl(
         bleManager.disconnect(closeGatt)
     }
 
-    override fun connect(stop: CountDownLatch): Observable<PodEvent> {
+    override fun closeLink() {
+        bleManager.closeLink()
+    }
+
+    override fun removeBond() {
+        bleManager.removeBond()
+    }
+
+    override fun connect(stop: StopConnecting): Observable<PodEvent> {
         return observeConnectToPodWithStop(stop)
             .interceptPodEvents()
     }
 
-    private fun observeConnectToPodWithStop(stop: CountDownLatch): Observable<PodEvent> {
+    private fun observeConnectToPodWithStop(stop: StopConnecting): Observable<PodEvent> {
         return Observable.defer {
             bleManager.connect(stop)
                 .doOnError { throwable -> logger.warn(LTag.PUMPBTCOMM, "observeConnectToPodWithStop error=$throwable") }
@@ -221,6 +229,8 @@ class OmnipodDashManagerImpl(
     private fun observeSendProgramBasalCommand(basalProgram: BasalProgram, hasBasalBeepEnabled: Boolean): Observable<PodEvent> {
         return Observable.defer {
             val currentTime = Date()
+            val timeZone = PodTimeZone.now(currentTime.time)
+            podStateManager.recordBasalProgramTimeZone(timeZone)
             logger.debug(LTag.PUMPCOMM, "Programming basal. currentTime={}, basalProgram={}", currentTime, basalProgram)
             bleManager.sendCommand(
                 ProgramBasalCommand.Builder()
@@ -229,12 +239,13 @@ class OmnipodDashManagerImpl(
                     .setNonce(NONCE)
                     .setProgramReminder(ProgramReminder(atStart = hasBasalBeepEnabled, atEnd = false, atInterval = 0))
                     .setBasalProgram(basalProgram)
-                    .setCurrentTime(currentTime)
+                    .setCurrentTime(currentTime.time)
                     .build(),
                 DefaultStatusResponse::class
-            )
-        }.doOnComplete {
-            podStateManager.updateTimeZone()
+            ).doOnComplete {
+                // Activation has no active command; other programs record the zone on confirmation.
+                if (podStateManager.activeCommand == null) podStateManager.confirmTimeZone(timeZone)
+            }
         }
     }
 
@@ -258,7 +269,7 @@ class OmnipodDashManagerImpl(
                     .setUniqueId(podStateManager.uniqueId!!.toInt())
                     .setLotNumber(podStateManager.lotNumber!!.toInt())
                     .setPodSequenceNumber(podStateManager.podSequenceNumber!!.toInt())
-                    .setInitializationTime(Date())
+                    .setInitializationTime(System.currentTimeMillis())
                     .build(),
                 SetUniqueIdResponse::class
             )
@@ -433,7 +444,7 @@ class OmnipodDashManagerImpl(
             )
         }
         if (podStateManager.activationProgress.isBefore(ActivationProgress.UPDATED_EXPIRATION_ALERTS)) {
-            val podLifeLeft = Duration.between(ZonedDateTime.now(), podStateManager.expiry)
+            val podLifeLeft = Duration.ofMillis(podStateManager.expiry!! - System.currentTimeMillis())
 
             val expirationAlarmEnabled = userConfiguredExpirationAlarmHours != null && userConfiguredExpirationAlarmHours > 0
             val expirationAlarmDelay = podLifeLeft.minus(
@@ -472,7 +483,7 @@ class OmnipodDashManagerImpl(
             )
             val userExpiryReminderEnabled = userConfiguredExpirationReminderHours != null && userConfiguredExpirationReminderHours > 0
             val userExpiryReminderDelay = podLifeLeft.minus(
-                Duration.ofHours(userConfiguredExpirationReminderHours ?: (MAX_POD_LIFETIME.toHours() + 1))
+                Duration.ofHours(userConfiguredExpirationReminderHours ?: (MAX_POD_LIFETIME.inWholeHours + 1))
             )
             if (userExpiryReminderDelay.isNegative) {
                 logger.warn(
@@ -671,7 +682,7 @@ class OmnipodDashManagerImpl(
         ).interceptPodEvents()
     }
 
-    private fun observeSendSilenceAlertsCommand(alertTypes: EnumSet<AlertType>): Observable<PodEvent> {
+    private fun observeSendSilenceAlertsCommand(alertTypes: Set<AlertType>): Observable<PodEvent> {
         return Observable.defer {
             bleManager.sendCommand(
                 SilenceAlertsCommand.Builder()
@@ -685,7 +696,7 @@ class OmnipodDashManagerImpl(
         }
     }
 
-    override fun silenceAlerts(alertTypes: EnumSet<AlertType>): Observable<PodEvent> {
+    override fun silenceAlerts(alertTypes: Set<AlertType>): Observable<PodEvent> {
         return Observable.concat(
             observePodRunning,
             observeConnectToPod,
@@ -702,12 +713,14 @@ class OmnipodDashManagerImpl(
                     .setNonce(NONCE)
                     .build(),
                 DefaultStatusResponse::class
-            ).doOnComplete { bleManager.removeBond() }
+            )
         }
 
     override fun deactivatePod(): Observable<PodEvent> {
         return Observable.concat(
-            observeConnectToPod,
+            // The command queue does not connect to a pod that does not run, so this is the only connect for a pod
+            // that has stopped. It tries once more, because a first connect fails now and then.
+            observeConnectToPod.retry(1) { it is FailedToConnectException },
             observeSendDeactivateCommand
         ).interceptPodEvents()
     }

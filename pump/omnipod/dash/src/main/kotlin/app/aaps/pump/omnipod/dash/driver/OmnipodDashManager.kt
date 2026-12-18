@@ -1,5 +1,6 @@
 package app.aaps.pump.omnipod.dash.driver
 
+import app.aaps.pump.omnipod.common.bledriver.comm.session.StopConnecting
 import app.aaps.pump.omnipod.common.bledriver.event.PodEvent
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.AlertConfiguration
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.AlertTrigger
@@ -8,8 +9,6 @@ import app.aaps.pump.omnipod.common.bledriver.pod.definition.BasalProgram
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.BeepType
 import app.aaps.pump.omnipod.common.bledriver.pod.response.ResponseType
 import io.reactivex.rxjava3.core.Observable
-import java.util.EnumSet
-import java.util.concurrent.CountDownLatch
 
 interface OmnipodDashManager {
 
@@ -42,11 +41,20 @@ interface OmnipodDashManager {
 
     fun programAlerts(alertConfigurations: List<AlertConfiguration>): Observable<PodEvent>
 
-    fun silenceAlerts(alertTypes: EnumSet<AlertType>): Observable<PodEvent>
+    fun silenceAlerts(alertTypes: Set<AlertType>): Observable<PodEvent>
 
     fun deactivatePod(): Observable<PodEvent>
 
     fun disconnect(closeGatt: Boolean = false)
 
-    fun connect(stop: CountDownLatch): Observable<PodEvent>
+    /** Closes the link and forgets it, so the next connect starts new. For a driver that stops. */
+    fun closeLink()
+
+    /**
+     * Removes the bond the phone has with the pod, if it has one. For a pod that is removed from AAPS. It needs the
+     * address of the pod, so it is called before the pod state is cleared.
+     */
+    fun removeBond()
+
+    fun connect(stop: StopConnecting): Observable<PodEvent>
 }

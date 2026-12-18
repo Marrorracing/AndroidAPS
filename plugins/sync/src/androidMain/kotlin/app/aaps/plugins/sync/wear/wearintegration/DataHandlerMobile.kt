@@ -403,8 +403,16 @@ class DataHandlerMobile(
         }
         onEventSync<EventData.SnoozeAlert> { uiInteraction.stopAlarm("Muted from wear") }
         // Not gated by the wear control switch, like the mute above: they only answer an alarm
-        onEventSync<EventData.DismissAlert> { uiInteraction.dismissAlarm("Dismissed from wear") }
-        onEventSync<EventData.MuteAlert> { uiInteraction.muteAlarm(it.minutes, "Muted from wear for ${it.minutes} min") }
+        // Dismiss there is Dismiss here. A swipe, and Silence of a watch app older than 4.1, is quiet on this phone only. The
+        // watch names the alarm it shows; one that shows a card that is no alert, and an older watch app, cannot
+        onEventSync<EventData.DismissAlert> {
+            when {
+                it.everywhere                        -> uiInteraction.dismissAlarm("Dismissed from wear", it.source, it.key)
+                it.source != null && it.key != null -> uiInteraction.muteAlarm(null, "Swiped on wear", it.source, it.key)
+                else                                 -> uiInteraction.stopAlarm("Silenced from wear")
+            }
+        }
+        onEventSync<EventData.MuteAlert> { uiInteraction.muteAlarm(it.minutes, "Silenced from wear for ${it.minutes} min", it.source, it.key) }
         // Not gated by the wear control switch, like the mute above: it only ends or moves a reminder
         onEvent<EventData.ActionEatReminder> { handleEatReminder(it) }
         onEventSync<EventData.WearException> { fabricPrivacy.logWearException(it) }
@@ -832,7 +840,7 @@ class DataHandlerMobile(
             state?.let { add(EventData.ConfirmActionLine(ConfirmationRole.SCENE.name, it.scene.name)) }
             if (triggerChain) {
                 add(EventData.ConfirmActionLine(ConfirmationRole.NORMAL.name, rh.gs(CoreUiStrings.scene_skip_to_label)))
-                add(EventData.ConfirmActionLine(ConfirmationRole.SCENE.name, chainTarget!!.name))
+                add(EventData.ConfirmActionLine(ConfirmationRole.SCENE.name, chainTarget.name))
             } else {
                 chainTarget?.let { add(EventData.ConfirmActionLine(ConfirmationRole.INFO.name, rh.gs(CoreUiStrings.scene_end_follow_up_not_started, it.name))) }
             }
@@ -1007,7 +1015,7 @@ class DataHandlerMobile(
     private suspend fun handleFillPresetPreCheck(command: EventData.ActionFillPresetPreCheck) {
         if (rejectIfAapsClient()) return
         if (rejectIfPrimeNotAvailable()) return
-        runningModeGuard.rejectionMessage(PumpCommandGate.CommandKind.BOLUS)?.let {
+        runningModeGuard.rejectionMessage(PumpCommandGate.CommandKind.PRIME)?.let {
             sendError(it)
             return
         }
@@ -1032,7 +1040,7 @@ class DataHandlerMobile(
     private suspend fun handleFillPreCheck(command: EventData.ActionFillPreCheck) {
         if (rejectIfAapsClient()) return
         if (rejectIfPrimeNotAvailable()) return
-        runningModeGuard.rejectionMessage(PumpCommandGate.CommandKind.BOLUS)?.let {
+        runningModeGuard.rejectionMessage(PumpCommandGate.CommandKind.PRIME)?.let {
             sendError(it)
             return
         }
@@ -1051,7 +1059,9 @@ class DataHandlerMobile(
     private suspend fun handleProfileSwitchSendInitialData() {
         val activeProfileSwitch = persistenceLayer.getEffectiveProfileSwitchActiveAt(dateUtil.now())
         if (activeProfileSwitch != null) { // read CPP values
-            sendToWear(EventData.ActionProfileSwitchOpenActivity(T.msecs(activeProfileSwitch.originalTimeshift).hours().toInt(), activeProfileSwitch.originalPercentage, activeProfileSwitch.originalDuration.toInt()))
+            // The duration is the requested switch's: the EPS has none
+            val duration = persistenceLayer.getProfileSwitchActiveAt(dateUtil.now())?.duration ?: 0L
+            sendToWear(EventData.ActionProfileSwitchOpenActivity(T.msecs(activeProfileSwitch.originalTimeshift).hours().toInt(), activeProfileSwitch.originalPercentage, duration.toInt()))
         } else {
             sendError(rh.gs(SyncStrings.no_active_profile))
             return
@@ -1360,21 +1370,22 @@ class DataHandlerMobile(
     /**
      * The profile in force for Loop Status, or null when none is set.
      *
-     * A temporary switch ends at its start plus its duration - not at the stored end, which the
-     * sync paths leave at zero - and the profile that returns is whichever switch is in force one
-     * millisecond after that, the same rule the phone's profile management uses. A switch the
-     * active scene made is marked, so the watch can show the scene's icon beside it.
+     * The name and values are the effective switch's, what the pump runs. It has no duration, so the
+     * end is the one of the profile switch in force now, and the profile that returns is whichever
+     * switch is in force one millisecond after that, the same rule the phone's profile management
+     * uses. A switch the active scene made is marked, so the watch can show the scene's icon beside it.
      *
      * internal so DataHandlerMobileProfileInfoTest can drive it without the whole status builder.
      */
     internal suspend fun profileInfo(now: Long, sceneRecords: ActiveSceneState.ScopedRecords?): ProfileInfo? {
         val switch = persistenceLayer.getEffectiveProfileSwitchActiveAt(now) ?: return null
-        val end = if (switch.originalDuration > 0) switch.timestamp + switch.originalDuration else null
+        val requested = persistenceLayer.getProfileSwitchActiveAt(now)
+        val end = requested?.takeIf { it.duration > 0 }?.end
         // The scene's profile switch id is a local id on both sides: the client resolves it by
         // Nightscout id. The link stored on the effective switch is not: a client gets the master's
         // id from Nightscout. So the mark compares against the profile switch in force now instead.
         val scenePsId = sceneRecords?.psId
-        val fromScene = scenePsId != null && persistenceLayer.getProfileSwitchActiveAt(now)?.id == scenePsId
+        val fromScene = scenePsId != null && requested?.id == scenePsId
         return ProfileInfo(
             name = switch.originalProfileName,
             percentage = switch.originalPercentage,
@@ -1631,16 +1642,21 @@ class DataHandlerMobile(
         // profile there is no IU conversion to make, so the reservoir is reported as unavailable
         // rather than converted at a guessed concentration.
         val concentration = profile?.iCfg?.concentration
-        val reservoir = concentration?.let { c ->
-            pump.reservoirLevel.value.iU(c).let { if (pump.pumpDescription.isPatchPump && it > maxReading) maxReading else it }
-        } ?: 0.0
+        // Null also when the pump has not told it yet, as after an app start. On AAPSClient the local pump is the
+        // VirtualPump with a fixed 50 U: the master's reservoir comes with its device status, in insulin units already.
+        val reservoirKnown: Double? =
+            if (config.AAPSCLIENT) processedDeviceStatusData.pumpData?.reservoir
+            else concentration?.let { c ->
+                pump.reservoirLevel.value?.iU(c)?.let { if (pump.pumpDescription.isPatchPump && it > maxReading) maxReading else it }
+            }
+        val reservoir = reservoirKnown ?: 0.0
         val reservoirString = if (reservoir > 0) decimalFormatter.to0Decimal(reservoir, rh.gs(CoreUiStrings.insulin_unit_shortname)) else ""
         val resUrgent = preferences.get(IntKey.OverviewResCritical)
         val resWarn = preferences.get(IntKey.OverviewResWarning)
         val reservoirLevel = when {
             // Unknown must not fall through the thresholds: a 0.0 reservoir is <= resUrgent and would
             // raise a false critical-reservoir alarm on the watch.
-            concentration == null  -> 0
+            reservoirKnown == null -> 0
             reservoir <= resUrgent -> 2
             reservoir <= resWarn   -> 1
             else                   -> 0

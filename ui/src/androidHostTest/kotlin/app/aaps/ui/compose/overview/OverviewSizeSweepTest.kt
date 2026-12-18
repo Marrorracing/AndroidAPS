@@ -13,21 +13,21 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onLast
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.aaps.core.data.model.GlucoseUnit
 import app.aaps.core.data.model.RM
 import app.aaps.core.data.model.TDD
 import app.aaps.core.data.model.TE
-import app.aaps.core.interfaces.overview.graph.TbrState
 import app.aaps.core.interfaces.utils.TimeDiff
 import app.aaps.core.ui.compose.preference.PreferenceSubScreenDef
 import app.aaps.ui.compose.main.TempTargetChipState
@@ -35,6 +35,7 @@ import app.aaps.ui.compose.overview.statusLights.StatusViewModel
 import app.aaps.ui.compose.testing.AapsScreenFixture
 import app.aaps.ui.compose.testing.OverviewViewModelFixture
 import app.aaps.ui.compose.testing.OverviewViewModelFixture.Companion.NOW
+import app.aaps.ui.compose.testing.textProblems
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
@@ -60,14 +61,16 @@ import app.aaps.core.ui.R as CoreUiR
 
 /**
  * The overview at every window size from a small phone to a big tablet, in every shape from very wide
- * to very tall, with the normal and a large system font.
+ * to very tall, with the normal, a large and the largest system font.
  *
  * Issue #5355 was found on one folding phone, but the fault was general: whatever did not fit was cut
  * or broken instead of giving way. So this does not test a list of devices - the next new screen is
- * somewhere in this range. On every size it checks what must hold everywhere:
- *  - no text breaks inside a word ("Cann / ula"),
- *  - no text is cut off without an ellipsis ("23:36(" for "23:36(-1)"),
- *  - no text is taller than the place it has (the second line of a chip cut in half).
+ * somewhere in this range. On every size it checks what must hold everywhere, see [textProblems]: no
+ * text breaks inside a word ("Cann / ula"), is cut off without an ellipsis, or is taller than the place
+ * it has (the second line of a chip cut in half).
+ *
+ * At the largest font the narrow windows get the compact header, BG above the chips (see
+ * `isCompactHeader`), so both headers are checked.
  *
  * The status rows have the widest age on purpose, "8d23h", and a cannula usage beside it.
  *
@@ -111,17 +114,54 @@ class OverviewSizeSweepTest {
         assertNoProblems(sweep(expandStatus = true))
     }
 
+    /**
+     * The stacked layout keeps the status card at the top and scrolls only the graphs. On a short phone the open card is
+     * taller than the window, and its last rows were under the bottom bar with no way to scroll to them.
+     */
+    @Test
+    fun `every row of the open status card can be reached at any window size`() {
+        val rows = listOf(CoreUiR.string.cannula, CoreUiR.string.sensor_label, CoreUiR.string.pb_label).map { RuntimeEnvironment.getApplication().getString(it) }
+        assertNoProblems(sweep(expandStatus = true, bars = BARS) { where ->
+            compose.textProblems(where) + rows.mapNotNull { row -> reachProblem(row)?.let { "$where: $it" } }
+        })
+    }
+
+    /** Null when the row named [row] is, or can be scrolled, fully into the window. */
+    private fun reachProblem(row: String): String? {
+        val nodes = compose.onAllNodesWithText(row, useUnmergedTree = true)
+        // A row squeezed out of its column has no height, or is not laid out at all and so is no node
+        if (nodes.fetchSemanticsNodes().lastOrNull()?.size?.height.let { it == null || it == 0 }) return "\"$row\" has no room"
+        val node = nodes.onLast()
+        if (isInWindow(node)) return null
+        runCatching { node.performScrollTo() }.onFailure { return "\"$row\" is outside the window and nothing scrolls to it" }
+        compose.waitForIdle()
+        return if (isInWindow(node)) null else "\"$row\" is outside the window, also after scrolling to it"
+    }
+
+    private fun isInWindow(node: SemanticsNodeInteraction): Boolean {
+        val window = compose.onNodeWithTag(WINDOW_TAG).fetchSemanticsNode().boundsInRoot
+        val bottomBar = with(compose.density) { BARS.calculateBottomPadding().toPx() }
+        val semantics = node.fetchSemanticsNode()
+        val top = semantics.positionInRoot.y
+        // boundsInRoot is what the parents leave visible, size is the whole row name
+        return top >= window.top - 1 && top + semantics.size.height <= window.bottom - bottomBar + 1 && semantics.boundsInRoot.height >= semantics.size.height - 1
+    }
+
     private fun assertNoProblems(problems: List<String>) {
         if (problems.isNotEmpty()) throw AssertionError("${problems.size} problems:\n" + problems.joinToString("\n"))
     }
 
-    private fun sweep(expandStatus: Boolean): List<String> {
+    private fun sweep(
+        expandStatus: Boolean,
+        bars: PaddingValues = PaddingValues(0.dp),
+        check: (where: String) -> List<String> = { compose.textProblems(it) }
+    ): List<String> {
         val status = viewModels.awaitStatusItems()
         runBlocking { withTimeout(5_000) { status.uiState.first { it.cannulaStatus?.level != null } } }
         var window by mutableStateOf(Window(widthDp = 400, heightDp = 800, fontScale = 1f))
         compose.setContent {
             AtWindowSize(window) {
-                screen.Content { Overview(status = status) }
+                screen.Content { Overview(status = status, bars = bars) }
             }
         }
         val expandLabel = RuntimeEnvironment.getApplication().getString(CoreUiR.string.expand)
@@ -134,46 +174,18 @@ class OverviewSizeSweepTest {
                     compose.waitForIdle()
                     if (expandStatus) {
                         compose.onAllNodesWithContentDescription(expandLabel).fetchSemanticsNodes().forEach { _ ->
-                            compose.onAllNodesWithContentDescription(expandLabel)[0].performClick()
+                            val expand = compose.onAllNodesWithContentDescription(expandLabel)[0]
+                            // In a short window the card is below the visible part, where a click does nothing. No scroll: it is in view.
+                            runCatching { expand.performScrollTo() }
+                            expand.performClick()
                             compose.waitForIdle()
                         }
                     }
-                    problems += textProblems("$width x $height dp, font $fontScale")
+                    problems += check("$width x $height dp, font $fontScale")
                 }
             }
         }
         return problems.distinct()
-    }
-
-    /** Every text on the screen that is broken inside a word, cut without an ellipsis, or too tall. */
-    private fun textProblems(where: String): List<String> =
-        compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.GetTextLayoutResult), useUnmergedTree = true)
-            .fetchSemanticsNodes()
-            .flatMap { node ->
-                val results = mutableListOf<TextLayoutResult>()
-                node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action?.invoke(results)
-                val shown = node.config.getOrNull(SemanticsProperties.Text)?.joinToString().orEmpty()
-                results.mapNotNull { result -> problemOf(result)?.let { "$where: \"${shown.ifEmpty { result.layoutInput.text.text }}\" $it" } }
-            }
-
-    private fun problemOf(result: TextLayoutResult): String? {
-        val text = result.layoutInput.text.text
-        val lastLine = result.lineCount - 1
-        // Not didOverflowHeight: that is also true for a text cut with an ellipsis on purpose. This is the
-        // box being lower than the lines in it, so they are cut at the top or the bottom.
-        if (result.size.height < result.multiParagraph.height) {
-            return "is taller than its place: ${result.multiParagraph.height.roundToInt()} px high in ${result.size.height} px, " +
-                "${result.size.width} px wide"
-        }
-        // Not didOverflowWidth: a centred text reports that even when it fits (see ActionButtonsTest).
-        if (result.multiParagraph.didExceedMaxLines && !result.isLineEllipsized(lastLine)) return "is cut off without an ellipsis"
-        for (line in 0 until lastLine) {
-            val end = result.getLineEnd(line)
-            if (end in 1 until text.length && text[end - 1].isLetterOrDigit() && text[end].isLetterOrDigit()) {
-                return "breaks inside a word, after \"${text.substring(0, end)}\""
-            }
-        }
-        return null
     }
 
     /** "8d23h" on every status row and a cannula usage, like the screen in issue #5355. */
@@ -196,21 +208,21 @@ class OverviewSizeSweepTest {
     }
 
     @Composable
-    private fun Overview(status: StatusViewModel) {
+    private fun Overview(status: StatusViewModel, bars: PaddingValues) {
         OverviewScreen(
             profileName = PROFILE_NAME, isProfileModified = true, profileProgress = 0.3f,
             tempTargetText = TT_TEXT, tempTargetState = TempTargetChipState.Active,
             tempTargetProgress = 0.5f, tempTargetReason = null,
             runningMode = RM.Mode.CLOSED_LOOP, runningModeText = RM_TEXT,
-            runningModeRemaining = "", runningModeProgress = 0f,
-            tbrState = TbrState.NONE, smbEnabled = true, isSimpleMode = false, calcProgress = 100,
+            runningModeRemaining = "",
+            smbState = SmbState.ON, isSimpleMode = false, calcProgress = 100,
             graphViewModel = viewModels.graphViewModel, chipsViewModel = viewModels.chipsViewModel,
             manageViewModel = viewModels.manageViewModel, statusViewModel = status,
             statusLightsDef = PreferenceSubScreenDef(key = "statuslights", titleResId = CoreUiR.string.statuslights),
             onNavigate = {}, onTbrChipClick = {}, onIobChipClick = {},
             notifications = emptyList(), onDismissNotification = {}, onNotificationActionClick = {},
             autoShowNotificationSheet = false, onAutoShowConsumed = {},
-            paddingValues = PaddingValues(0.dp)
+            paddingValues = bars
         )
     }
 
@@ -234,7 +246,7 @@ class OverviewSizeSweepTest {
             LocalConfiguration provides configuration,
             LocalDensity provides Density(density.density, window.fontScale)
         ) {
-            Box(Modifier.requiredSize(window.widthDp.dp, window.heightDp.dp)) { content() }
+            Box(Modifier.requiredSize(window.widthDp.dp, window.heightDp.dp).testTag(WINDOW_TAG)) { content() }
         }
     }
 
@@ -242,6 +254,11 @@ class OverviewSizeSweepTest {
 
         private const val DAY = 24 * 60 * 60 * 1000L
         private const val HOUR = 60 * 60 * 1000L
+
+        private const val WINDOW_TAG = "window"
+
+        /** The room the bars take on a phone: the status bar with the top bar, and the bottom bar with the navigation bar. */
+        private val BARS = PaddingValues(top = 88.dp, bottom = 104.dp)
 
         /** From a small phone to a big tablet. */
         private val WIDTHS = 320..1600 step 80
@@ -252,8 +269,8 @@ class OverviewSizeSweepTest {
         private const val MIN_SIDE = 320
         private const val MAX_SIDE = 1600
 
-        /** The normal font, and a large one as some users set it. */
-        private val FONT_SCALES = listOf(1f, 1.3f)
+        /** The normal font, a large one as some users set it, and the largest: 2.0 on Samsung and from Android 14. */
+        private val FONT_SCALES = listOf(1f, 1.3f, 2f)
 
         // Long on purpose: the texts from the screen in issue #5355
         private const val PROFILE_NAME = "Vsedni den copy (95%)"

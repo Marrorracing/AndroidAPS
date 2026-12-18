@@ -1,12 +1,12 @@
 package app.aaps.plugins.sync.nsclientV3.clientcontrol
 
+import app.aaps.core.interfaces.alerts.Alert
+import app.aaps.core.interfaces.alerts.Alerts
 import app.aaps.core.interfaces.bolus.MasterActionExecutor
 import app.aaps.core.interfaces.configuration.Config
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.UserEntryLogger
-import app.aaps.core.interfaces.notifications.AapsNotification
-import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.nsclient.NSClientRepository
 import app.aaps.core.interfaces.protection.SecureEncrypt
 import app.aaps.core.interfaces.pump.BolusProgressData
@@ -16,6 +16,7 @@ import app.aaps.core.interfaces.scenes.ActiveSceneSync
 import app.aaps.core.interfaces.scenes.ClientControlSendResult
 import app.aaps.core.interfaces.scenes.SceneAutomationApi
 import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.LongComposedKey
 import app.aaps.core.keys.StringKey
 import app.aaps.core.keys.StringNonKey
@@ -83,7 +84,7 @@ class ClientControlUplinkIntegrationTest {
     // Deterministic symmetric SecureEncrypt — same fake the repository/receiver tests use.
     private val secureEncrypt = object : SecureEncrypt {
         override fun encrypt(plaintextSecret: String, keystoreAlias: String): String = "ENC:$keystoreAlias:${plaintextSecret.reversed()}"
-        override fun decrypt(encryptedSecret: String): String = encryptedSecret.removePrefix("ENC:NsClientControlSecret:").reversed()
+        override fun decrypt(encryptedSecret: String): String = encryptedSecret.substringAfter("ENC:").substringAfter(":").reversed()
         override fun isValidDataString(data: String?): Boolean = data != null && data.startsWith("ENC:")
         override fun deleteKey(keystoreAlias: String) {}
     }
@@ -113,7 +114,7 @@ class ClientControlUplinkIntegrationTest {
     @Mock private lateinit var runningConfigurationPublisher: RunningConfigurationPublisher
     @Mock private lateinit var persistenceLayer: PersistenceLayer
     @Mock private lateinit var masterActionExecutor: MasterActionExecutor
-    @Mock private lateinit var notificationManager: NotificationManager
+    @Mock private lateinit var alerts: Alerts
     private val rh = generatedTextResolver("sync" to SyncStringsValues::textOf)
     @Mock private lateinit var masterConfig: Config
     @Mock private lateinit var bolusProgressData: BolusProgressData
@@ -166,8 +167,8 @@ class ClientControlUplinkIntegrationTest {
         // ---------- master Preferences fake ----------
         // Client control ON — the receiver now gates ALL client→master traffic (commands AND the preferences-update
         // settings sync) on this, matching the old WS-path drop. Off → the uplink is rejected (see ClientControlReceiverTest).
-        // On the master, client control on is hardened mode on.
-        whenever(masterPrefs.hardenedMode).thenReturn(true)
+        // The master allows client control.
+        whenever(masterPrefs.get(BooleanKey.AllowClientControl)).thenReturn(true)
         whenever(masterPrefs.get(StringNonKey.NsClientControlAuthorizedClients)).thenAnswer { masterAuthorizedClients }
         doAnswer { masterAuthorizedClients = it.getArgument(1); null }
             .whenever(masterPrefs).put(eq(StringNonKey.NsClientControlAuthorizedClients), any<String>())
@@ -198,7 +199,7 @@ class ClientControlUplinkIntegrationTest {
         // ---------- real components ----------
         clientPairingRepository = ClientPairingRepository(clientPrefs, secureEncrypt, aapsLogger)
         clientControlPublisher = ClientControlPublisher(clientPairingRepository, { nsClientV3Plugin }, nsClientRepository, dateUtil, aapsLogger)
-        whenever(notificationManager.notifications).thenReturn(MutableStateFlow(emptyList<AapsNotification>()))
+        whenever(alerts.active).thenReturn(MutableStateFlow(emptyList<Alert>()))
         whenever(bolusProgressData.state).thenReturn(MutableStateFlow<BolusProgressState?>(null))
         clientScope = CoroutineScope(Dispatchers.Unconfined)
         val clientControlRoundTrip =
@@ -209,7 +210,7 @@ class ClientControlUplinkIntegrationTest {
                 nsClientRepository,
                 clientConfig,
                 dateUtil,
-                notificationManager,
+                alerts,
                 rh,
                 bolusProgressData,
                 aapsLogger,
@@ -222,14 +223,14 @@ class ClientControlUplinkIntegrationTest {
         masterScope = CoroutineScope(Dispatchers.Unconfined)
         masterReceiver = ClientControlReceiver(
             masterAuthorizedRepository, { nsClientV3Plugin }, nsClientRepository, sceneAutomationApi,
-            offerPublisher, masterPrefs, dateUtil, uel, runningConfigurationPublisher, persistenceLayer, masterActionExecutor, notificationManager, masterConfig, bolusProgressData, commandQueue, rh, aapsLogger,
+            offerPublisher, masterPrefs, dateUtil, uel, runningConfigurationPublisher, persistenceLayer, masterActionExecutor, { alerts }, masterConfig, bolusProgressData, commandQueue, rh, aapsLogger,
             masterScope, clientTokens, mock<MasterSigningKey>(), mock()
         )
         clientKeyExchange = ClientKeyExchange(clientPairingRepository, { clientControlRoundTrip }, clientPrefs, nsClientRepository, aapsLogger)
             .also { it.tokenWorks = { _, _ -> true } }
 
         // ---------- pairing: same secret on both sides ----------
-        val (entry, secretHex) = masterAuthorizedRepository.addPending("phone", ClientRole.Admin, pairTtlMs = 60_000L, now = now - 10_000L)
+        val (entry, secretHex) = masterAuthorizedRepository.addPending("phone", ClientRole.Admin, pairTtlMs = 60_000L, now = now - 10_000L)!!
         masterAuthorizedRepository.markActive(entry.clientId, counterReceived = 0L, now = now - 5_000L)
         // check(), not a bare call: pair() refuses when the secret cannot be wrapped, and a test that
         // silently ran unpaired would pass for the wrong reason. It also keeps setUp returning Unit.

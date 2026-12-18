@@ -23,6 +23,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.navigation.compose.NavHost
 import app.aaps.appshell.AapsAppRoot
 import app.aaps.appshell.StartupFailedScreen
+import app.aaps.appshell.start.AppStartPlatform
 import app.aaps.appshell.navigation.AppRoute
 import app.aaps.appshell.navigation.ElementNavigator
 import app.aaps.appshell.navigation.appNavGraph
@@ -37,7 +38,6 @@ import app.aaps.core.interfaces.protection.ProtectionCheck
 import app.aaps.core.interfaces.resources.LanguageTag
 import app.aaps.core.interfaces.resources.TextRefValueRegistry
 import app.aaps.core.keys.StringKey
-import app.aaps.core.objects.di.CoreObjectsGraph
 import app.aaps.core.ui.CoreUiStrings
 import app.aaps.core.ui.compose.LocalMetroViewModelFactory
 import app.aaps.core.ui.compose.metroViewModel
@@ -51,9 +51,9 @@ import app.aaps.desktop.shell.secure.KeyVaultUnavailableException
 import app.aaps.implementation.logging.AAPSLoggerDesktop
 import app.aaps.desktop.shell.platform.openFolder
 import app.aaps.implementation.maintenance.DesktopFolders
-import app.aaps.shared.clientbindings.ClientGraphBindings
 import app.aaps.shared.clientbindings.ClientViewModelFactory
 import app.aaps.shared.impl.sharedPreferences.StoreUnreadableException
+import app.aaps.ui.activities.AlertScreen
 import app.aaps.ui.compose.configuration.ConfigurationViewModel
 import app.aaps.ui.compose.insulinManagement.InsulinManagementViewModel
 import app.aaps.ui.compose.loopSheet.LoopActionViewModel
@@ -78,9 +78,10 @@ import app.aaps.ui.compose.tempTarget.TempTargetManagementViewModel
 import app.aaps.ui.compose.treatments.viewmodels.TreatmentsViewModel
 import app.aaps.ui.compose.treatmentsSheet.TreatmentViewModel
 import app.aaps.ui.search.SearchViewModel
-import dev.zacsweers.metro.createGraphFactory
+import dev.zacsweers.metro.createGraph
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.runBlocking
 import java.io.File
 import java.io.RandomAccessFile
 import java.nio.channels.FileChannel
@@ -213,7 +214,7 @@ private class DesktopStartup {
  * screen.
  */
 private fun startApp(storage: DesktopStorage.Opened): DesktopAppGraph {
-    val graph = createGraphFactory<DesktopAppGraph.Factory>().create(CoreObjectsGraph, ClientGraphBindings)
+    val graph = createGraph<DesktopAppGraph>()
     startPlugins(graph)
     // Said in the app, not only in the log: the user is the one who can fix it, by installing a keyring.
     if (storage.fallbackReason != null)
@@ -270,15 +271,15 @@ private fun claimSingleInstance() {
 }
 
 /**
- * Registers the plugins and picks the active one in each category, before anything draws.
+ * Runs the start every platform runs, before anything draws.
  *
- * Order matters and both steps are needed. Registering the list is not enough on its own: until the
- * selections are verified, `activePump` has nothing to return and throws "No pump selected" from the
- * first view model that asks. Android does exactly this in `MainApp`, and because `ConfigBuilderImpl`
- * is shared now, the desktop calls the same `initialize()` rather than a copy of what it does.
+ * `AppStartSequence` is the same code `MainApp` runs: the migrations, the database vacuum, the plugins and
+ * every start after them, in one order. It runs here on the start thread, which the window already waits
+ * for, so the first screen is built only after the plugins have started. Until then `activePump` has
+ * nothing to return and throws "No pump selected" from the first view model that asks.
  *
  * String owners come first: a screen that renders before them shows string names rather than words,
- * and the plugin descriptions built below carry names.
+ * and the plugin descriptions built by the start carry names.
  */
 private fun startPlugins(graph: DesktopAppGraph) {
     GeneratedStringOwners.registerAll()
@@ -309,17 +310,26 @@ private fun startPlugins(graph: DesktopAppGraph) {
     // Sorted by the key each plugin registers itself with, which is the order the plugin list is
     // shown in and the order category defaults are picked in.
     val plugins = graph.contributedPlugins.entries.sortedBy { it.key }.map { it.value }
-    graph.pluginStore.plugins = plugins
-    graph.configBuilder.initialize()
-    // The periodic housekeeping Android gets from KeepAliveWorker. The work is shared; only the
-    // trigger is not, because there is no WorkManager here.
-    graph.periodicMaintenance.start(graph.appScope)
-    // A snackbar sent while no window is showing one becomes a system notification instead of being
-    // lost. The same shared class Android and iOS start.
-    graph.snackbarNotificationFallback.start()
-    // The "time to eat" alarm lives in this process; set it again when a timer was running. Master only.
-    graph.eatReminder.restore()
-    graph.logger.debug(LTag.CORE, "Registered ${plugins.size} plugins and verified selections")
+    runBlocking { graph.appStartSequence.run(plugins, DesktopStartPlatform(graph)) }
+}
+
+/** What only the desktop does during the start. `AppStartSequence` decides when. */
+private class DesktopStartPlatform(private val graph: DesktopAppGraph) : AppStartPlatform {
+
+    // The desktop build has no build number. The version name and the commit tell the builds apart.
+    override val versionCode: Int = 0
+
+    override val deviceName: String = "${System.getProperty("os.name")} ${System.getProperty("os.version")}"
+
+    override fun startServices() = Unit
+
+    // The periodic housekeeping Android gets from KeepAliveWorker. The work is shared; only the trigger
+    // is not, because there is no WorkManager here. Its first pass runs at once.
+    override fun startKeepAlive() {
+        graph.periodicMaintenance.start(graph.appScope)
+    }
+
+    override suspend fun beforeReady() = Unit
 }
 
 /** The language tag for the stored language setting, or the machine's language when it follows the device. */
@@ -406,6 +416,19 @@ private fun AapsDesktopApp(graph: DesktopAppGraph, appIcon: Painter, appName: St
             onNavControllerReady = {},
             onClose = { logger.error(LTag.CORE, "Initialization failed and the window was asked to close") }
         ) { navController ->
+            // The alarm screen of a ringing alert, in place of the app, as on iOS: the same shared screen and buttons
+            val alarmScreen by graph.alertPlatform.alarmScreen.collectAsState()
+            alarmScreen?.let { alert ->
+                AlertScreen(
+                    alerts = graph.alerts,
+                    source = alert.source,
+                    key = alert.key,
+                    uel = graph.uel,
+                    onClose = { graph.alertPlatform.alarmScreenClosed(alert.source, alert.key) }
+                )
+                return@AapsAppRoot
+            }
+
             // Resolved here rather than inside the NavHost: appNavGraph is a builder, not a
             // composable, so a view model cannot be asked for from within it.
             // The overview and the drawer must share one instance, or a menu action would talk to a
@@ -420,8 +443,7 @@ private fun AapsDesktopApp(graph: DesktopAppGraph, appIcon: Painter, appName: St
                 activePlugin = graph.activePlugin,
                 protectionCheck = graph.protectionCheck,
                 configBuilder = graph.configBuilder,
-                dexcomBoyda = graph.dexcomBoyda,
-                onOpenCgmApp = { pkg -> logger.error(LTag.CORE, "No CGM app to open on desktop: $pkg") },
+                onOpenCgmApp = { packages -> logger.error(LTag.CORE, "No CGM app to open on desktop: $packages") },
                 onExit = { logger.debug(LTag.CORE, "Exit requested from the menu") },
                 onRequestDirectoryAccess = { logger.debug(LTag.CORE, "Desktop reads its own folder; nothing to grant") },
                 onOpenUrl = { url -> graph.urlOpener.open(url) }
@@ -475,11 +497,15 @@ private fun AapsDesktopApp(graph: DesktopAppGraph, appIcon: Painter, appName: St
                     rxBus = graph.rxBus,
                     activePlugin = graph.activePlugin,
                     pluginPermissions = graph.pluginPermissions,
-                    // Passed so the rules can be read and edited here. The runtime is deliberately
-                    // NOT started on a client: `MainApp` calls `automationRuntime.start()`, this shell
-                    // does not, and that is the design - a follower edits definitions and the master
-                    // runs them. Do not "fix" the missing start() call; it would give a second machine
-                    // the power to fire the same rules.
+                    // Passed so the rules can be read and edited here. A follower edits definitions
+                    // and the master runs them - and `start()` is what the follower needs to do its
+                    // half: it loads the rules and keeps them in step with the master. It is called
+                    // during startup above, as `MainApp` does on every flavour.
+                    //
+                    // This does not give this machine the power to fire anything: see the comment on
+                    // that call. An earlier comment here said the missing `start()` was the design
+                    // and warned against calling it; it was not - the rule list was simply always
+                    // empty on desktop and iOS.
                     automationRuntime = graph.automationRuntime,
                     preferences = graph.preferences,
                     rh = graph.textResolver,

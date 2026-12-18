@@ -5,6 +5,10 @@ import app.aaps.plugins.sync.nsclientV3.NSClientV3Plugin
 import app.aaps.plugins.sync.nsclientV3.compose.NSClientRepositoryImpl
 import app.aaps.shared.tests.TestBaseWithProfile
 import com.google.common.truth.Truth.assertThat
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.Mock
@@ -36,7 +40,6 @@ class NsConnectHandlerTest : TestBaseWithProfile() {
         override fun on(event: String, listener: (payload: String) -> Unit) = Unit
         override fun connect() = Unit
         override fun close() = Unit
-        override fun emitAlarmAck(level: Int, group: String, silenceForMillis: Long) = Unit
 
         override fun emitWithAck(event: String, payload: String, ack: (response: String) -> Unit) {
             emittedEvent = event
@@ -73,9 +76,10 @@ class NsConnectHandlerTest : TestBaseWithProfile() {
         sut.onConnectStorage(socket) {}
 
         assertThat(socket.emittedEvent).isEqualTo("subscribe")
-        listOf("devicestatus", "entries", "profile", "treatments", "foods", "settings").forEach {
-            assertThat(socket.emittedPayload).contains(it)
-        }
+        // The exact names: Nightscout leaves out one it does not know, with no error. "foods" was such a name, and a
+        // check with contains("food") let it pass (#5675).
+        val collections = Json.parseToJsonElement(socket.emittedPayload!!).jsonObject["collections"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertThat(collections).containsExactly("devicestatus", "entries", "profile", "treatments", "food", "settings")
     }
 
     @Test
@@ -133,24 +137,6 @@ class NsConnectHandlerTest : TestBaseWithProfile() {
         assertThat(called).isFalse()
     }
 
-    // ---- alarms -----------------------------------------------------------------------------
-
-    @Test
-    fun `the alarm subscribe carries the token and nothing else`() {
-        val socket = FakeSocket(success())
-
-        sut.onConnectAlarms(socket)
-
-        assertThat(socket.emittedEvent).isEqualTo("subscribe")
-        assertThat(socket.emittedPayload).contains("token")
-        assertThat(socket.emittedPayload).doesNotContain("collections")
-    }
-
-    @Test
-    fun `a missing alarm socket is survived`() {
-        sut.onConnectAlarms(null)
-    }
-
     // ---- disconnects ------------------------------------------------------------------------
 
     /** Whatever arrived while the socket was up may now be behind, so the next load starts over. */
@@ -164,14 +150,5 @@ class NsConnectHandlerTest : TestBaseWithProfile() {
         verify(nsClientV3Plugin).initialLoadFinished = false
     }
 
-    /**
-     * Android logged this and the other platforms did not, so an alarm socket dropping was invisible
-     * on iOS and the desktop. Nothing else depends on it - being able to read it is the point.
-     */
-    @Test
-    fun `an alarm disconnect is survived and does not touch the load state`() {
-        sut.onDisconnectAlarm("ping timeout")
 
-        verify(nsClientV3Plugin, never()).executeLoop(any())
-    }
 }

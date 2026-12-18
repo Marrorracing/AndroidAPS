@@ -2,6 +2,7 @@ package app.aaps.core.nssdk.localmodel.clientcontrol
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 /**
  * The closed family of payloads a paired client can send to a master inside a
@@ -70,6 +71,30 @@ sealed class ClientControlMessage {
     @Serializable
     @SerialName("scene_commit")
     data class SceneCommit(
+        val bolusId: Long
+    ) : ClientControlMessage()
+
+    /**
+     * Client asks the master to PREPARE a change of the running scene: the master checks it against ITS running scene,
+     * authors the confirmation lines, parks it, and returns the preview in the signed ack. TWO-STEP — a
+     * [SceneChangeCommit] follows and actually changes it. A null field leaves that part as it is: [endsAt] the new end
+     * (epoch ms, the master's clock), [profilePercentage], [targetMgdl], [smb] the scene's own SMB setting.
+     *
+     * A master older than this message cannot read it and answers with a plain failure.
+     */
+    @Serializable
+    @SerialName("scene_change_prepare")
+    data class SceneChangePrepare(
+        val endsAt: Long? = null,
+        val profilePercentage: Int? = null,
+        val targetMgdl: Double? = null,
+        val smb: Boolean? = null
+    ) : ClientControlMessage()
+
+    /** Client confirms a prepared change: the master applies the change parked under [bolusId] EXACTLY once. */
+    @Serializable
+    @SerialName("scene_change_commit")
+    data class SceneChangeCommit(
         val bolusId: Long
     ) : ClientControlMessage()
 
@@ -177,6 +202,24 @@ sealed class ClientControlMessage {
     data object DismissAlarm : ClientControlMessage()
 
     /**
+     * Dismiss of a BG alarm on a client (`_docs/ALARMS.md`, decision 21): the same alarm goes away on the master, which
+     * passes it to every client in its hot status doc. It is already gone on the client, so there is no ACK: the client sends
+     * it again after an outage until that doc shows it.
+     * [until] is when it rings again if it is still there, [sentAt] the client's clock when it was given, both epoch ms.
+     * [stage] is how bad the alarm was there (`AlertStage` as JSON): a phone where it is worse keeps ringing. Null for missed
+     * readings.
+     */
+    @Serializable
+    @SerialName("alert_silence")
+    data class AlertSilence(
+        val source: String,
+        val key: String,
+        val until: Long,
+        val sentAt: Long,
+        val stage: JsonElement? = null
+    ) : ClientControlMessage()
+
+    /**
      * Client asks the master to abort the in-progress bolus it initiated (the one being mirrored to this client).
      * Fire-and-forget: the master calls commandQueue.cancelAllBoluses() and the resulting progress terminal mirrors
      * back. Safe (only ever delivers less) and idempotent.
@@ -262,7 +305,17 @@ data class BatchActionDto(
     // in its confirmation. calibration reuses [glucoseMgdl] (the fingerstick value).
     val recordKind: String? = null,
     val nsIds: List<String> = emptyList(),
-    val localOnlyCount: Int = 0
+    val localOnlyCount: Int = 0,
+    // food_save: the food's values. [nsIds] holds the Nightscout id of the food to change, and is empty for a new
+    // food. Reuses [carbs].
+    val foodName: String? = null,
+    val foodCategory: String? = null,
+    val foodSubCategory: String? = null,
+    val portion: Double = 0.0,
+    val unit: String? = null,
+    val fat: Int? = null,
+    val protein: Int? = null,
+    val energy: Int? = null
 ) {
 
     companion object {
@@ -296,5 +349,8 @@ data class BatchActionDto(
 
         // calibration: the master stores the fingerstick [glucoseMgdl] paired with its own latest sensor reading.
         const val TYPE_CALIBRATION = "calibration"
+
+        // food_save: the master adds a food, or changes its own copy of the food with the Nightscout id in [nsIds].
+        const val TYPE_FOOD_SAVE = "food_save"
     }
 }

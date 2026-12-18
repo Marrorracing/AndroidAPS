@@ -76,6 +76,8 @@ import java.util.TimeZone
 import app.aaps.core.interfaces.R as InterfacesR
 import app.aaps.core.ui.R as CoreUiR
 import app.aaps.pump.omnipod.common.R as CommonR
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
 
 @Stable
 // Registers itself: @ViewModelKey infers the key from the class. No graph entry, and deliberately
@@ -158,7 +160,7 @@ class DashOverviewViewModel(
         // Bluetooth section (Dash-specific)
         add(
             PumpInfoRow(
-                label = rh.gs(R.string.omnipod_dash_overview_bluetooth_address),
+                label = rh.gs(CommonR.string.omnipod_common_overview_bluetooth_address),
                 value = podStateManager.bluetoothAddress ?: PLACEHOLDER
             )
         )
@@ -174,7 +176,7 @@ class DashOverviewViewModel(
         }
         add(
             PumpInfoRow(
-                label = rh.gs(R.string.omnipod_dash_overview_bluetooth_connection_quality),
+                label = rh.gs(CommonR.string.omnipod_common_overview_bluetooth_connection_quality),
                 value = connQuality,
                 level = connLevel
             )
@@ -183,7 +185,7 @@ class DashOverviewViewModel(
         if (config.isEngineeringMode()) {
             add(
                 PumpInfoRow(
-                    label = rh.gs(R.string.omnipod_dash_overview_delivery_status),
+                    label = rh.gs(CommonR.string.omnipod_common_overview_delivery_status),
                     value = podStateManager.deliveryStatus?.toString() ?: PLACEHOLDER
                 )
             )
@@ -214,7 +216,7 @@ class DashOverviewViewModel(
             add(
                 PumpInfoRow(
                     label = rh.gs(CommonR.string.omnipod_common_overview_firmware_version),
-                    value = rh.gs(R.string.omnipod_dash_overview_firmware_version_value, podStateManager.firmwareVersion.toString(), podStateManager.bluetoothVersion.toString())
+                    value = rh.gs(CommonR.string.omnipod_common_overview_firmware_version_value, podStateManager.firmwareVersion.toString(), podStateManager.bluetoothVersion.toString())
                 )
             )
 
@@ -228,11 +230,11 @@ class DashOverviewViewModel(
             } ?: PLACEHOLDER
 
             val timeOnPodValue = podStateManager.time?.let {
-                rh.gs(CommonR.string.omnipod_common_time_with_timezone, dateUtil.dateAndTimeString(it.toEpochSecond() * 1000), timeZoneStr)
+                rh.gs(CommonR.string.omnipod_common_time_with_timezone, dateUtil.dateAndTimeString(it), timeZoneStr)
             } ?: PLACEHOLDER
 
             val timeDeviationTooBig = podStateManager.timeDrift?.let {
-                Duration.ofMinutes(MAX_TIME_DEVIATION_MINUTES).minus(it.abs()).isNegative
+                it.absoluteValue > MAX_TIME_DEVIATION_MINUTES.minutes
             } == true
             val timeLevel = when {
                 !podStateManager.sameTimeZone -> StatusLevel.CRITICAL  // magenta → critical
@@ -246,8 +248,8 @@ class DashOverviewViewModel(
             addAll(
                 podExpiryRows(
                     rh, dateUtil, dateUtil.now(),
-                    expiresAt = expiresAt?.toInstant()?.toEpochMilli(),
-                    hardEndAt = expiresAt?.plusHours(POD_GRACE_PERIOD_HOURS)?.toInstant()?.toEpochMilli()
+                    expiresAt = expiresAt,
+                    hardEndAt = expiresAt?.let { it + POD_GRACE_PERIOD_HOURS.hours.inWholeMilliseconds }
                 ) { dateUtil.dateAndTimeString(it) }
             )
 
@@ -269,7 +271,7 @@ class DashOverviewViewModel(
             // Base basal rate
             val basalText = if (podStateManager.basalProgram != null && !podStateManager.isSuspended) {
                 ch.basalRateString(
-                    rate = PumpRate(omnipodDashPumpPlugin.model().determineCorrectBasalSize(podStateManager.basalProgram!!.rateAt(System.currentTimeMillis()))),
+                    rate = PumpRate(omnipodDashPumpPlugin.model().determineCorrectBasalSize(podStateManager.basalProgram!!.rateAt(System.currentTimeMillis(), podStateManager.timeZoneOffset))),
                     isAbsolute = true
                 )
             } else PLACEHOLDER
@@ -428,7 +430,7 @@ class DashOverviewViewModel(
     }
 
     fun confirmDiscardPod() {
-        podStateManager.reset()
+        omnipodDashPumpPlugin.removePod()
     }
 
     // endregion
@@ -520,8 +522,8 @@ class DashOverviewViewModel(
             AlertType.EXPIRATION_IMMINENT -> CommonR.string.omnipod_common_alert_expiration
             AlertType.USER_SET_EXPIRATION -> CommonR.string.omnipod_common_alert_expiration_advisory
             AlertType.AUTO_OFF            -> CommonR.string.omnipod_common_alert_shutdown_imminent
-            AlertType.SUSPEND_IN_PROGRESS -> R.string.omnipod_common_alert_delivery_suspended
-            AlertType.SUSPEND_ENDED       -> R.string.omnipod_common_alert_delivery_suspended
+            AlertType.SUSPEND_IN_PROGRESS -> CommonR.string.omnipod_common_alert_delivery_suspended
+            AlertType.SUSPEND_ENDED       -> CommonR.string.omnipod_common_alert_delivery_suspended
             else                          -> CommonR.string.omnipod_common_alert_unknown_alert
         }
         return rh.gs(id)

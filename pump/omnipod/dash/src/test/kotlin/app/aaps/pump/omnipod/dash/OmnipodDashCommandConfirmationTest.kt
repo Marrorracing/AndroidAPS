@@ -5,17 +5,18 @@ import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.notifications.NotificationId
 import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.protection.ProtectionCheck
-import app.aaps.core.interfaces.pump.BlePreCheck
 import app.aaps.core.interfaces.pump.BolusProgressData
 import app.aaps.core.interfaces.pump.PumpEnactResult
 import app.aaps.core.interfaces.pump.PumpSync
+import app.aaps.core.interfaces.pump.ble.BleCentral
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.interfaces.rx.AapsSchedulers
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventProfileChangeRequested
-import app.aaps.core.interfaces.ui.UiInteraction
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.ui.compose.pump.BleReadyCheck
+import app.aaps.pump.omnipod.common.alerts.OmnipodAlerts
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.BasalProgram
 import app.aaps.pump.omnipod.common.bledriver.pod.state.CommandConfirmed
 import app.aaps.pump.omnipod.common.bledriver.pod.state.OmnipodDashPodStateManager
@@ -23,6 +24,7 @@ import app.aaps.pump.omnipod.common.definition.OmnipodCommandType
 import app.aaps.pump.omnipod.common.history.data.HistoryRecord
 import app.aaps.pump.omnipod.common.history.data.InitialResult
 import app.aaps.pump.omnipod.common.queue.command.CommandDisableSuspendAlerts
+import app.aaps.pump.omnipod.common.util.PodTimeZone
 import app.aaps.pump.omnipod.dash.driver.OmnipodDashManager
 import app.aaps.pump.omnipod.dash.history.DashHistory
 import app.aaps.pump.omnipod.dash.history.database.DashHistoryDatabase
@@ -62,6 +64,8 @@ class OmnipodDashCommandConfirmationTest {
     @BeforeEach
     fun setUp() {
         podStateManager = mock()
+        // A mock would give 0 for this and for the next number, so every command would read the status first.
+        whenever(podStateManager.sequenceNumberOfLastProgrammingCommand).thenReturn(null)
         history = mock()
         pumpSync = mock()
         commandQueue = mock()
@@ -78,13 +82,14 @@ class OmnipodDashCommandConfirmationTest {
             pumpSync = pumpSync,
             rxBus = rxBus,
             aapsSchedulers = mock<AapsSchedulers>(),
-            uiInteraction = mock<UiInteraction>(),
+            omnipodAlerts = mock<OmnipodAlerts>(),
             notificationManager = notificationManager,
             pumpEnactResultProvider = { mock<PumpEnactResult>() },
             bolusProgressData = mock<BolusProgressData>(),
             dashHistoryDatabase = mock<DashHistoryDatabase>(),
             protectionCheck = mock<ProtectionCheck>(),
-            blePreCheck = mock<BlePreCheck>()
+            bleReadyCheck = mock<BleReadyCheck>(),
+            central = mock<BleCentral>()
         )
     }
 
@@ -97,7 +102,7 @@ class OmnipodDashCommandConfirmationTest {
         verifyBlocking(pumpSync) { syncStopTemporaryBasalWithPumpId(eq(CREATED_AT), eq(HISTORY_ID), eq(PumpType.OMNIPOD_DASH), any(), any()) }
         verifyBlocking(commandQueue, timeout(2_000)) { customCommand(any<CommandDisableSuspendAlerts>()) }
         verify(podStateManager).basalProgram = basalProgram
-        verify(notificationManager).dismiss(NotificationId.OMNIPOD_POD_SUSPENDED)
+        verify(podStateManager).tempBasal = null
         verify(notificationManager).dismiss(NotificationId.OMNIPOD_TIME_OUT_OF_SYNC)
     }
 
@@ -109,6 +114,40 @@ class OmnipodDashCommandConfirmationTest {
         sut.handleCommandConfirmation(confirmation(success = true))
 
         verify(rxBus, never()).send(any<EventProfileChangeRequested>())
+    }
+
+    @Test
+    fun `late time confirmation uses the sent offset and clears the in-progress flag`() = runBlocking<Unit> {
+        givenHistoryEntry(OmnipodCommandType.SET_TIME)
+        val sentZone = PodTimeZone("Europe/Amsterdam", 7200000, CREATED_AT)
+        whenever(podStateManager.timeChangeInProgress).thenReturn(true)
+        val original = confirmation(success = true)
+
+        sut.handleCommandConfirmation(original.copy(command = original.command.copy(basalTimeZone = sentZone)))
+
+        verify(podStateManager).confirmTimeZone(sentZone)
+        verify(podStateManager, never()).updateTimeZone()
+        verify(podStateManager).timeChangeInProgress = false
+    }
+
+    @Test
+    fun `confirmed suspend retains the internal zero basal`() = runBlocking<Unit> {
+        givenHistoryEntry(OmnipodCommandType.SUSPEND_DELIVERY)
+
+        sut.handleCommandConfirmation(confirmation(success = true))
+
+        verify(podStateManager, never()).tempBasal = null
+    }
+
+    @Test
+    fun `cancel during suspension retains the internal zero basal`() = runBlocking<Unit> {
+        givenHistoryEntry(OmnipodCommandType.CANCEL_TEMPORARY_BASAL)
+        whenever(podStateManager.isSuspended).thenReturn(true)
+
+        sut.handleCommandConfirmation(confirmation(success = true))
+
+        verify(podStateManager, never()).tempBasal = null
+        verifyBlocking(pumpSync, never()) { syncStopTemporaryBasalWithPumpId(any(), any(), any(), any(), any()) }
     }
 
     @Test

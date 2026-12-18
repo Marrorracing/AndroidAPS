@@ -16,12 +16,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.aaps.core.data.pump.defs.PumpType
 import app.aaps.core.interfaces.protection.ProtectionCheck
-import app.aaps.core.interfaces.pump.BlePreCheck
+import app.aaps.core.interfaces.pump.ble.BleCentral
 import app.aaps.core.interfaces.resources.ResourceHelper
 import app.aaps.core.ui.compose.ComposablePluginContent
 import app.aaps.core.ui.compose.ToolbarConfig
 import app.aaps.core.ui.compose.metroViewModel
-import app.aaps.pump.omnipod.common.R
+import app.aaps.core.ui.compose.pump.BleReadyCheck
 import app.aaps.pump.omnipod.common.ui.compose.OmnipodComposeHost
 import app.aaps.pump.omnipod.common.ui.compose.OmnipodPodHistoryScreen
 import app.aaps.pump.omnipod.omnipod5.bledriver.comm.pair.O5RegistrationData
@@ -29,11 +29,13 @@ import app.aaps.pump.omnipod.omnipod5.ui.O5CredentialImportViewModel
 import app.aaps.pump.omnipod.omnipod5.ui.O5CredentialImportWebViewScreen
 import app.aaps.pump.omnipod.omnipod5.ui.wizard.compose.O5OmnipodWizardViewModel
 import app.aaps.core.ui.R as CoreUiR
+import app.aaps.pump.omnipod.omnipod5.R as O5R
 
 class OmnipodO5ComposeContent(
     private val pluginName: String,
     private val protectionCheck: ProtectionCheck,
-    private val blePreCheck: BlePreCheck,
+    private val bleReadyCheck: BleReadyCheck,
+    private val central: BleCentral,
     private val rh: ResourceHelper
 ) : ComposablePluginContent {
 
@@ -47,7 +49,8 @@ class OmnipodO5ComposeContent(
         val credentialViewModel: O5CredentialImportViewModel = metroViewModel()
         OmnipodComposeHost(
             pluginName = pluginName,
-            blePreCheck = blePreCheck,
+            bleReadyCheck = bleReadyCheck,
+            central = central,
             setToolbarConfig = setToolbarConfig,
             onNavigateBack = onNavigateBack,
             onSettings = onSettings,
@@ -62,9 +65,9 @@ class OmnipodO5ComposeContent(
             showExtraContentForHistory = true,
             credentialImportContent = { onImported, onBack ->
                 val context = LocalContext.current
-                val title = stringResource(R.string.omnipod_5_certificate_store_import)
-                val importedMessage = stringResource(R.string.omnipod_5_certificate_imported)
-                val importErrorMessage = stringResource(R.string.omnipod_5_certificate_import_error)
+                val title = stringResource(O5R.string.omnipod_5_certificate_store_import)
+                val importedMessage = stringResource(O5R.string.omnipod_5_certificate_imported)
+                val importErrorMessage = stringResource(O5R.string.omnipod_5_certificate_import_error)
                 LaunchedEffect(Unit) {
                     setToolbarConfig(
                         ToolbarConfig(
@@ -79,7 +82,7 @@ class OmnipodO5ComposeContent(
                     )
                 }
                 O5CredentialImportWebViewScreen(
-                    url = stringResource(R.string.omnipod_5_login),
+                    url = stringResource(O5R.string.omnipod_5_login),
                     onImportCredential = credentialViewModel::importFromWebMessage,
                     onImported = {
                         Toast.makeText(context, importedMessage, Toast.LENGTH_LONG).show()
@@ -92,7 +95,7 @@ class OmnipodO5ComposeContent(
                 )
             },
             extraContent = { onBack ->
-                val title = stringResource(R.string.omnipod_5_name)
+                val title = stringResource(O5R.string.omnipod_5_name)
                 LaunchedEffect(title) {
                     setToolbarConfig(
                         ToolbarConfig(

@@ -15,6 +15,7 @@ import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileRepository
+import app.aaps.core.interfaces.pump.ble.BleCentral
 import app.aaps.core.interfaces.pump.ble.ScannedDevice
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
@@ -23,6 +24,7 @@ import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.IntKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.ui.compose.pump.ProfileGateStepHost
+import app.aaps.core.ui.compose.pump.WizardScan
 import app.aaps.core.ui.compose.pump.activateProfileFromGate
 import app.aaps.core.ui.compose.pump.switchToWizardInsulin
 import app.aaps.core.ui.compose.siteRotation.BodyType
@@ -84,10 +86,21 @@ class MedtrumPatchViewModel(
     private val persistenceLayer: PersistenceLayer,
     private val bleTransport: MedtrumBleTransport,
     private val rh: ResourceHelper,
-    private val rxBus: RxBus
+    private val rxBus: RxBus,
+    bleCentral: BleCentral
 ) : ViewModel(), SiteLocationStepHost, ProfileGateStepHost {
 
     private val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+
+    private val deviceScan = WizardScan(
+        scope = viewModelScope,
+        adapterState = bleCentral.adapterState,
+        onStart = ::beginDeviceScan,
+        onStop = ::endDeviceScan
+    )
+
+    /** The scan step's scan: whether it runs, and why it found nothing when it has ended */
+    val deviceScanState: StateFlow<WizardScan.State> = deviceScan.state
     val concentrationEnabled: Boolean
         get() = preferences.get(BooleanKey.GeneralInsulinConcentration)
     private val medtrumService: MedtrumService?
@@ -178,6 +191,15 @@ class MedtrumPatchViewModel(
                     when (state) {
                         ConnectionState.CONNECTED                                 -> {
                             medtrumPump.lastConnection = System.currentTimeMillis()
+                            // The service sets CONNECTED only after the handshake. The retry limit below is for a
+                            // connect that fails, for example with a wrong session token. A link that worked and
+                            // dropped later starts a new count, or the wizard shows an error while the patch is
+                            // fine (#5776).
+                            connectRetryCounter = 0
+                            // The patch can report "primed" while a dropped link is set up again. moveStep then
+                            // refuses the move, and the prime screen does not ask again. Move now.
+                            if (_patchStep.value == PatchStep.PRIMING && _setupStep.value == SetupStep.PRIMED)
+                                moveStep(PatchStep.PRIME_COMPLETE)
                         }
 
                         ConnectionState.DISCONNECTED                              -> {
@@ -444,7 +466,9 @@ class MedtrumPatchViewModel(
 
     fun startActivate() {
         scope.launch {
-            if (medtrumService?.startActivate() == true) {
+            // The insulin switch to the chosen insulin comes after the activation, so the concentration of
+            // the running profile can still be the one of the old insulin here
+            if (medtrumService?.startActivate(_selectedInsulin.value?.concentration) == true) {
                 aapsLogger.info(LTag.PUMP, "startActivate: success!")
             } else {
                 aapsLogger.info(LTag.PUMP, "startActivate: failure!")
@@ -543,7 +567,11 @@ class MedtrumPatchViewModel(
 
     // endregion
 
-    fun startDeviceScan() {
+    fun startDeviceScan() = deviceScan.start()
+
+    fun stopDeviceScan() = deviceScan.stop()
+
+    private fun beginDeviceScan() {
         _scannedDevices.value = emptyList()
         bleTransport.scanner.startScan()
         scanJob = viewModelScope.launch {
@@ -556,7 +584,7 @@ class MedtrumPatchViewModel(
         }
     }
 
-    fun stopDeviceScan() {
+    private fun endDeviceScan() {
         bleTransport.scanner.stopScan()
         scanJob?.cancel()
         scanJob = null

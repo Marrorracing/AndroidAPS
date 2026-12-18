@@ -47,8 +47,7 @@ class PluginLifetimeWorkScanTest {
         "GlunovoPlugin#onStart" to "same handler, torn down in onStop",
         "IntelligoPlugin#contentUri" to "the refreshLoop it posts is removed in onStop",
         "IntelligoPlugin#onStart" to "same handler, torn down in onStop",
-        "RandomBgPlugin#interval" to "the refreshLoop it posts is removed in onStop",
-        "RandomBgPlugin#onStart" to "same handler, torn down in onStop",
+        "RandomBgPlugin#onStart" to "the refresh loop is one job on appScope; onStop cancels it and releases the wake lock (stopLoop), and a second onStart stops the first loop before it starts another",
         "SignatureVerifierPlugin#onStart" to "onStop removes the callbacks, quits the looper and nulls the handler",
         "OmnipodDashPumpPlugin#scope" to "onStop cancels the scope and tears the handler down",
         "OmnipodDashPumpPlugin#onStart" to "onStop cancels the scope and tears the handler down",
@@ -105,7 +104,7 @@ class PluginLifetimeWorkScanTest {
     private val declaration = Regex("""\b(?:appScope|pluginScope)\s*:\s*CoroutineScope""")
 
     private fun repoRoot(): File {
-        var dir: File? = File(System.getProperty("user.dir"))
+        var dir: File? = File(System.getProperty("user.dir")!!)
         while (dir != null && !File(dir, "settings.gradle").exists() && !File(dir, "settings.gradle.kts").exists()) dir = dir.parentFile
         return checkNotNull(dir) { "Could not find the repository root above ${System.getProperty("user.dir")}" }
     }
@@ -257,19 +256,23 @@ class PluginLifetimeWorkScanTest {
                 "before anything is queued. The only site here where cancelling really does prevent the command."
         ),
         "DanaRSPlugin.kt#changePump" to Site(
-            1,
+            2,
             "readStatus(device_changed). Status read, no dosing. The command is queued before the await, so a " +
                 "cancel only abandons the answer - but CommandExecutor drops the whole queue when the new " +
-                "driver reports !isConfigured(), so nothing reaches a pump. SAFE to abandon."
+                "driver reports !isConfigured(), so nothing reaches a pump. SAFE to abandon. " +
+                "connectNewPump() after an unpair (D9): ends the temp basal and extended bolus of the removed pump, no " +
+                "pump talk. Cancelled, they end at the next pairing as before. SAFE to abandon."
         ),
         "DiaconnG8Plugin.kt#changePump" to Site(
             1,
             "readStatus(reason). Same shape and same reasoning as DanaRSPlugin#changePump. SAFE to abandon."
         ),
         "EquilPumpPlugin.kt#getPumpStatus" to Site(
-            2,
+            3,
             "customCommand(CmdModeAndHistoryGet) and customCommand(CmdDevicesGet) - two launches on adjacent " +
-                "lines. Both are reads. SAFE to abandon; neither writes to the pump."
+                "lines. Both are reads. SAFE to abandon; neither writes to the pump. " +
+                "customCommand(CmdTimeSet) when the advertised pump clock is off: sets the clock, no dosing. " +
+                "Abandoned, the clock stays off until a later status read sets it. SAFE to abandon."
         ),
         "InsightPlugin.kt#onPumpPaired" to Site(
             1,
@@ -284,6 +287,59 @@ class PluginLifetimeWorkScanTest {
             1,
             "readStatus(omnipod_5_unconfirmed_command). A copy of OmnipodDashPumpPlugin#refreshStatusOnUnacknowledgedCommands. " +
                 "A read. SAFE to abandon."
+        ),
+        "OmnipodDashPumpPlugin.kt#queueStatusReadWhenUnconfirmed" to Site(
+            1,
+            "readStatus(unconfirmed_command), queued before the command that was not confirmed ends (D4). A read. " +
+                "SAFE to abandon; refreshStatusOnUnacknowledgedCommands queues the same read again within a minute."
+        ),
+        "O5PumpPlugin.kt#queueStatusReadAfterDoseCommand" to Site(
+            1,
+            "readStatus(omnipod_5_unconfirmed_command or omnipod_common_pod_left_stopped). The O5 copy of " +
+                "OmnipodDashPumpPlugin#queueStatusReadWhenUnconfirmed, and a read after a command that left the pod " +
+                "stopped. A read. SAFE to abandon; the next read of the loop raises the same alert."
+        ),
+        "OmnipodDashPumpPlugin.kt#queueStatusReadWhenLeftStopped" to Site(
+            1,
+            "readStatus(omnipod_common_pod_left_stopped) after a profile write, time change or resume that left the " +
+                "pod stopped, so \"delivery suspended\" is raised at once. A read. SAFE to abandon; the next read of " +
+                "the loop raises the same alert."
+        ),
+        "OmnipodDashPumpPlugin.kt#sendAlertSettingsAgainWhenSettledLate" to Site(
+            1,
+            "customCommand(CommandUpdateAlertConfiguration) once more after a status read settled an alert command late, " +
+                "at most 3 times in a row. Only the pod's alert settings, no insulin. SAFE to abandon; a change of a " +
+                "setting sends them again."
+        ),
+        "OmnipodDashPumpPlugin.kt#insertCannula" to Site(
+            1,
+            "readStatus(pod activated), queued before the cannula command ends (D4). A read that takes the " +
+                "reservoir away from its start value. SAFE to abandon; the next status read does the same."
+        ),
+        "O5PumpPlugin.kt#insertCannula" to Site(
+            1,
+            "readStatus(pod activated). The O5 copy of OmnipodDashPumpPlugin#insertCannula. A read. SAFE to abandon."
+        ),
+        "OmnipodDashPumpPlugin.kt#removePod" to Site(
+            1,
+            "Not a queue command and no pod talk: it writes the 0 U/h record of a removed pod (D9). SAFE to " +
+                "abandon; the check that runs every minute writes the same record when it is missing."
+        ),
+        "O5PumpPlugin.kt#removeDiscardedPod" to Site(
+            1,
+            "Not a queue command and no pod talk: it writes the 0 U/h record of a discarded pod (D9). The O5 copy " +
+                "of OmnipodDashPumpPlugin#removePod. SAFE to abandon; the next check writes the same record."
+        ),
+        "OmnipodDashPumpPlugin.kt#updateAlerts" to Site(
+            1,
+            "Not a queue command and no pod talk: it writes the announcement of a fault first found while the pod " +
+                "is deactivated, which does not ring. SAFE to abandon; the history then misses that one record. " +
+                "\"Announced\" is not stored, so the same fault can be written again after a restart."
+        ),
+        "O5PumpPlugin.kt#updateAlerts" to Site(
+            1,
+            "Not a queue command and no pod talk: the O5 copy of OmnipodDashPumpPlugin#updateAlerts, the " +
+                "announcement of a fault found during a deactivation. SAFE to abandon."
         ),
         "OmnipodErosPumpPlugin.kt#queueAcknowledgeAlertsCommand" to Site(
             1,

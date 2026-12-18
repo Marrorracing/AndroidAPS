@@ -1,5 +1,6 @@
 package app.aaps.pump.omnipod.dash.driver
 
+import app.aaps.pump.omnipod.common.bledriver.comm.DashBleManager
 import app.aaps.pump.omnipod.common.bledriver.comm.Ids
 import app.aaps.pump.omnipod.common.bledriver.comm.OmnipodDashBleManagerImpl
 import app.aaps.pump.omnipod.common.bledriver.comm.exceptions.BusyException
@@ -24,6 +25,7 @@ import app.aaps.pump.omnipod.common.bledriver.comm.session.ConnectionWaitConditi
 import app.aaps.pump.omnipod.common.bledriver.comm.session.EapSqn
 import app.aaps.pump.omnipod.common.bledriver.comm.session.NotConnected
 import app.aaps.pump.omnipod.common.bledriver.comm.session.Session
+import app.aaps.pump.omnipod.common.bledriver.comm.session.StopConnecting
 import app.aaps.pump.omnipod.common.bledriver.event.PodEvent
 import app.aaps.pump.omnipod.common.bledriver.pod.command.base.Command
 import app.aaps.pump.omnipod.common.bledriver.pod.response.Response
@@ -46,7 +48,6 @@ import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
-import java.util.concurrent.CountDownLatch
 
 /**
  * Tests the concrete DASH manager through its public API, with mocked BLE and session boundaries.
@@ -95,19 +96,19 @@ class OmnipodDashBleManagerTest {
             verify(podState).successfulConnections = 4
             verify(podState).commitEapAkaSequenceNumber()
         }
-        assertThat(ids.firstValue.myId.toLong()).isEqualTo(OmnipodDashBleManagerImpl.CONTROLLER_ID.toLong())
+        assertThat(ids.firstValue.myId.toLong()).isEqualTo(DashBleManager.CONTROLLER_ID.toLong())
         assertThat(ids.firstValue.podId.toLong()).isEqualTo(123456L)
         verify(connectionFactory).createConnection(address)
         verify(deviceManager).ensureBondedIfRequired(address)
     }
 
     @Test
-    fun `connect passes the stop latch to the connection`() {
-        val latch = CountDownLatch(1)
+    fun `connect passes the stop signal to the connection`() {
+        val stop = StopConnecting()
 
-        assertConnected(manager.connect(latch).test())
+        assertConnected(manager.connect(stop).test())
 
-        verify(connection).connect(ConnectionWaitCondition(stopConnection = latch))
+        verify(connection).connect(ConnectionWaitCondition(stopConnection = stop))
     }
 
     @Test
@@ -443,6 +444,24 @@ class OmnipodDashBleManagerTest {
         verifyNoInteractions(connectionFactory)
         whenever(podState.ltk).thenReturn(ltk)
         manager.pairNewPod().test().assertResult(PodEvent.AlreadyPaired)
+    }
+
+    @Test
+    fun `a closed link is forgotten and the next connect makes a new one`() {
+        assertConnected(manager.connect(1000).test())
+
+        manager.closeLink()
+
+        verify(connection).disconnect(true)
+        assertConnected(manager.connect(1000).test())
+        verify(connectionFactory, times(2)).createConnection(address)
+    }
+
+    @Test
+    fun `closing a link that was never made does nothing`() {
+        manager.closeLink()
+
+        verifyNoInteractions(connectionFactory)
     }
 
     private fun connectForCommand() {

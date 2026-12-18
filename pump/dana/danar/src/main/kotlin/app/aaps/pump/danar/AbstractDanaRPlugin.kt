@@ -38,6 +38,7 @@ import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.icons.IcPluginDanaI
 import app.aaps.pump.dana.DanaPump
+import app.aaps.pump.dana.alerts.DanaAlerts
 import app.aaps.pump.dana.comm.RecordTypes
 import app.aaps.pump.dana.database.DanaHistoryDatabase
 import app.aaps.pump.dana.keys.DanaBooleanKey
@@ -76,7 +77,8 @@ abstract class AbstractDanaRPlugin protected constructor(
     notificationManager: NotificationManager,
     protected var danaHistoryDatabase: DanaHistoryDatabase,
     protected var decimalFormatter: DecimalFormatter,
-    protected var pumpEnactResultProvider: () -> PumpEnactResult
+    protected var pumpEnactResultProvider: () -> PumpEnactResult,
+    protected val danaAlerts: DanaAlerts
 ) : PumpPluginBase(
     pluginDescription = PluginDescription()
         .mainType(PluginType.PUMP)
@@ -117,6 +119,8 @@ abstract class AbstractDanaRPlugin protected constructor(
 
         preferences.observe(DanaStringNonKey.RName).drop(1).onEach {
             danaPump.reset()
+            // Another pump, or none: no alert of the old pump is left
+            danaAlerts.pumpRemoved()
             pumpSync.connectNewPump(true)
             commandQueue.readStatus(rh.gs(app.aaps.core.ui.R.string.device_changed))
         }.launchIn(newScope)
@@ -127,6 +131,8 @@ abstract class AbstractDanaRPlugin protected constructor(
         super.onStop()
         scope?.cancel()
         scope = null
+        // Acceptance A6: the driver stops, so none of its alerts is left
+        danaAlerts.resolveAll()
     }
 
     override fun isSuspended(): Boolean {
@@ -140,17 +146,21 @@ abstract class AbstractDanaRPlugin protected constructor(
         val result = pumpEnactResultProvider()
         if (executionService == null) {
             aapsLogger.error("setNewBasalProfile sExecutionService is null")
-            // Service not bound yet — deferred, not a genuine error; re-pushed on reconnect. success=true keeps
-            // it out of the central failure alarm; enacted stays false so no PROFILE_SET_OK is posted.
-            result.success(true).comment("setNewBasalProfile sExecutionService is null")
+            // Service not bound yet: nothing was written. success=false, so no EffectiveProfileSwitch is saved for a
+            // profile the pump does not run (#5487). cancelled=true keeps it quiet: it is not a failed write, and
+            // KeepAlive sends the profile again while the requested switch is not running.
+            result.success(false).cancelled(true).comment("setNewBasalProfile sExecutionService is null")
             return result
         }
+        // Not read since the app start: read the pump first, the queue has connected for this write. Refused without a
+        // read, the write saved no EffectiveProfileSwitch, KeepAlive then asked only for the profile again and never for
+        // a status read, and the pump was never read.
+        if (!isInitialized()) executionService?.getPumpStatus()
         if (!isInitialized()) {
             aapsLogger.error("setNewBasalProfile not initialized")
-            // Not initialized yet — deferred, not a genuine error; re-pushed on reconnect. success=true keeps it
-            // out of the central failure alarm; enacted stays false so nothing is shown. Profile-set notifications
-            // (OK / clear-failed) are owned centrally by CommandQueueImplementation.onProfileChanged.
-            result.success(true).comment(app.aaps.core.ui.R.string.pump_not_initialized_profile_not_set)
+            // Still not initialized after the read: nothing was written, see the branch above (#5487). Profile-set
+            // notifications (OK / clear-failed) are owned centrally by CommandQueueImplementation.onProfileChanged.
+            result.success(false).cancelled(true).comment(app.aaps.core.ui.R.string.pump_not_initialized_profile_not_set)
             return result
         }
         // updateBasalsInPump now returns false on a genuine pump rejection (see the DanaR*ExecutionService

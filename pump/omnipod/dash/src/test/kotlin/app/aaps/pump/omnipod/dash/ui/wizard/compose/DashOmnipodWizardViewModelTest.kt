@@ -6,15 +6,12 @@ import app.aaps.core.data.ue.Sources
 import app.aaps.core.interfaces.db.PersistenceLayer
 import app.aaps.core.interfaces.insulin.InsulinManager
 import app.aaps.core.interfaces.logging.AAPSLogger
-import app.aaps.core.interfaces.notifications.NotificationManager
 import app.aaps.core.interfaces.profile.ProfileFunction
 import app.aaps.core.interfaces.profile.ProfileRepository
 import app.aaps.core.interfaces.profile.ProfileStore
 import app.aaps.core.interfaces.pump.PumpEnactResult
-import app.aaps.core.interfaces.pump.PumpSync
 import app.aaps.core.interfaces.queue.CommandQueue
 import app.aaps.core.interfaces.resources.ResourceHelper
-import app.aaps.core.interfaces.rx.AapsSchedulers
 import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.Event
 import app.aaps.core.interfaces.rx.events.EventShowDialog
@@ -22,12 +19,13 @@ import app.aaps.core.interfaces.utils.fabric.FabricPrivacy
 import app.aaps.core.keys.BooleanKey
 import app.aaps.core.keys.interfaces.Preferences
 import app.aaps.core.keys.interfaces.TextRef
-import app.aaps.pump.omnipod.common.bledriver.pod.state.OmnipodDashPodStateManager
+import app.aaps.pump.omnipod.common.queue.command.CommandDeactivatePod
+import app.aaps.pump.omnipod.common.queue.command.CommandInitializePod
+import app.aaps.pump.omnipod.common.queue.command.CommandInsertCannula
 import app.aaps.pump.omnipod.common.ui.wizard.compose.ActionState
 import app.aaps.pump.omnipod.common.ui.wizard.compose.ActivationType
 import app.aaps.pump.omnipod.common.ui.wizard.compose.OmnipodWizardStep
-import app.aaps.pump.omnipod.dash.driver.OmnipodDashManager
-import app.aaps.pump.omnipod.dash.history.DashHistory
+import app.aaps.pump.omnipod.dash.OmnipodDashPumpPlugin
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -42,9 +40,11 @@ import org.junit.jupiter.api.Test
 import org.mockito.Mock
 import org.mockito.MockitoAnnotations
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argThat
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.mock
+import org.mockito.kotlin.timeout
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyBlocking
 import org.mockito.kotlin.whenever
@@ -60,14 +60,10 @@ import org.mockito.kotlin.whenever
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class DashOmnipodWizardViewModelTest {
 
-    @Mock private lateinit var omnipodManager: OmnipodDashManager
-    @Mock private lateinit var podStateManager: OmnipodDashPodStateManager
+    @Mock private lateinit var omnipodDashPumpPlugin: OmnipodDashPumpPlugin
     @Mock private lateinit var preferences: Preferences
     @Mock private lateinit var rh: ResourceHelper
-    @Mock private lateinit var history: DashHistory
     @Mock private lateinit var commandQueue: CommandQueue
-    @Mock private lateinit var notificationManager: NotificationManager
-    @Mock private lateinit var pumpSync: PumpSync
     @Mock private lateinit var fabricPrivacy: FabricPrivacy
     @Mock private lateinit var insulinManager: InsulinManager
     @Mock private lateinit var profileFunction: ProfileFunction
@@ -75,7 +71,6 @@ internal class DashOmnipodWizardViewModelTest {
     @Mock private lateinit var persistenceLayer: PersistenceLayer
     @Mock private lateinit var pumpEnactResultProvider: () -> PumpEnactResult
     @Mock private lateinit var logger: AAPSLogger
-    @Mock private lateinit var aapsSchedulers: AapsSchedulers
     @Mock private lateinit var rxBus: RxBus
 
     private lateinit var sut: DashOmnipodWizardViewModel
@@ -86,9 +81,9 @@ internal class DashOmnipodWizardViewModelTest {
         MockitoAnnotations.openMocks(this)
         Dispatchers.setMain(mainDispatcher)
         sut = DashOmnipodWizardViewModel(
-            omnipodManager, podStateManager, preferences, rh, history, commandQueue,
-            notificationManager, pumpSync, fabricPrivacy, insulinManager, profileFunction,
-            profileRepository, persistenceLayer, pumpEnactResultProvider, logger, aapsSchedulers, rxBus
+            omnipodDashPumpPlugin, preferences, rh, commandQueue,
+            fabricPrivacy, insulinManager, profileFunction,
+            profileRepository, persistenceLayer, pumpEnactResultProvider, logger, rxBus
         )
     }
 
@@ -169,7 +164,7 @@ internal class DashOmnipodWizardViewModelTest {
     @Test
     fun profileGateStep_hasNoBodyTextResource() {
         // PROFILE_GATE uses its own composable and returns the literal 0 (deterministic, no R lookup).
-        assertThat(sut.getTextForStep(OmnipodWizardStep.PROFILE_GATE)).isEqualTo(0)
+        assertThat(sut.getTextForStep(OmnipodWizardStep.PROFILE_GATE)).isEqualTo(TextRef.Literal(""))
     }
 
     @Test
@@ -230,5 +225,33 @@ internal class DashOmnipodWizardViewModelTest {
         assertThat(sut.siteArrow.value).isEqualTo(TE.Arrow.UP)
         assertThat(sut.getSelectedSiteLocation()).isEqualTo(TE.Location.SIDE_RIGHT_UPPER_ARM)
         assertThat(sut.getSelectedSiteArrow()).isEqualTo(TE.Arrow.UP)
+    }
+
+    // The wizard does not talk to the pod. Each step that does is one command of the queue.
+
+    private fun runStep(step: OmnipodWizardStep) {
+        sut.moveToStep(step)
+        sut.executeAction()
+    }
+
+    @Test
+    fun `pairing and priming the pod is a command of the queue`() {
+        runStep(OmnipodWizardStep.INITIALIZE_POD)
+
+        verifyBlocking(commandQueue, timeout(2_000)) { customCommand(argThat { this is CommandInitializePod }) }
+    }
+
+    @Test
+    fun `inserting the cannula is a command of the queue`() {
+        runStep(OmnipodWizardStep.INSERT_CANNULA)
+
+        verifyBlocking(commandQueue, timeout(2_000)) { customCommand(argThat { this is CommandInsertCannula }) }
+    }
+
+    @Test
+    fun `deactivating the pod is a command of the queue`() {
+        runStep(OmnipodWizardStep.DEACTIVATE_POD)
+
+        verifyBlocking(commandQueue, timeout(2_000)) { customCommand(argThat { this is CommandDeactivatePod }) }
     }
 }

@@ -1,5 +1,6 @@
 package app.aaps.pump.omnipod.omnipod5.bledriver.pod.state
 
+import app.aaps.core.data.json.OrNullSerializer
 import app.aaps.core.interfaces.logging.AAPSLogger
 import app.aaps.core.interfaces.logging.LTag
 import app.aaps.core.keys.interfaces.Preferences
@@ -19,13 +20,21 @@ import app.aaps.pump.omnipod.common.bledriver.pod.response.PodInfoActivationTime
 import app.aaps.pump.omnipod.common.bledriver.pod.response.PodInfoTriggeredAlertsResponse
 import app.aaps.pump.omnipod.common.bledriver.pod.response.SetUniqueIdResponse
 import app.aaps.pump.omnipod.common.bledriver.pod.response.VersionResponse
+import app.aaps.pump.omnipod.common.bledriver.pod.state.AlertSetOrNull
+import app.aaps.pump.omnipod.common.bledriver.pod.state.BasalProgramOrNull
+import app.aaps.pump.omnipod.common.bledriver.pod.state.SoftwareVersionOrNull
+import app.aaps.pump.omnipod.common.bledriver.pod.state.podStateJson
+import app.aaps.pump.omnipod.common.util.PodTimeZone
 import app.aaps.pump.omnipod.omnipod5.bledriver.comm.O5IdRotation
 import app.aaps.pump.omnipod.omnipod5.keys.O5StringNonPreferenceKey
-import com.google.gson.Gson
-import java.io.Serializable
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonTransformingSerializer
 import java.util.Calendar
-import java.util.EnumSet
-import java.util.TimeZone
 import dev.zacsweers.metro.AppScope
 import dev.zacsweers.metro.ContributesBinding
 import dev.zacsweers.metro.Inject
@@ -34,7 +43,7 @@ import dev.zacsweers.metro.binding
 
 /**
  * [O5PodStateManager] persisted across app restarts, mirroring
- * `OmnipodDashPodStateManagerImpl`'s Gson + [Preferences] store/load pattern exactly -
+ * `OmnipodDashPodStateManagerImpl`'s JSON + [Preferences] store/load pattern exactly -
  * just for O5's smaller state surface (see [O5PodStateManager]'s class doc for why).
  */
 @ContributesBinding(AppScope::class, binding = binding<O5PodStateManager>())
@@ -44,14 +53,14 @@ class PersistedO5PodStateManager @Inject constructor(
     private val preferences: Preferences
 ) : O5PodStateManager {
 
-    private val gson = Gson()
-
     private var _podState: PodState? = null
 
+    /** The stored text this manager last read or wrote. A different text in storage was written by something else. */
+    @Volatile private var lastStored: String? = null
+
     /** Internal (rather than private) to allow unit testing within this module.
-     *  Lazily deserialized on first access, matching Dash's rationale: keep Gson
-     *  reflection off the main thread during app startup (Dagger constructs this
-     *  @Singleton eagerly). */
+     *  Lazily read on first access, matching Dash's rationale: keep the JSON
+     *  parsing off the main thread during app startup. */
     internal var podState: PodState
         get() = _podState ?: synchronized(this) { _podState ?: load().also { _podState = it } }
         set(value) {
@@ -181,14 +190,21 @@ class PersistedO5PodStateManager @Inject constructor(
     override val timeZoneOffset: Int? get() = podState.timeZoneOffset
     override val timeZoneUpdated: Long? get() = podState.timeZoneUpdated
 
-    override fun updateTimeZone() {
-        val timeZone = TimeZone.getDefault()
-        val now = System.currentTimeMillis()
-        podState.timeZoneOffset = timeZone.getOffset(now)
+    override fun updateTimeZone() = confirmTimeZone(PodTimeZone.now())
+
+    override fun confirmTimeZone(timeZone: PodTimeZone) {
+        podState.timeZoneOffset = timeZone.offset
         podState.timeZone = timeZone.id
-        podState.timeZoneUpdated = now
+        podState.timeZoneUpdated = timeZone.updatedAt
         store()
     }
+
+    override var timeChangeInProgress: Boolean
+        get() = podState.timeChangeInProgress
+        set(value) {
+            podState.timeChangeInProgress = value
+            store()
+        }
 
     override var deliverySuspended: Boolean
         get() = podState.deliverySuspended
@@ -255,7 +271,7 @@ class PersistedO5PodStateManager @Inject constructor(
     override val totalPulsesDelivered: Short? get() = podState.totalPulsesDelivered
     override val bolusPulsesRemaining: Short? get() = podState.bolusPulsesRemaining
     override val reservoirPulsesRemaining: Short? get() = podState.reservoirPulsesRemaining?.takeIf { it < 1023 }
-    override val activeAlerts: EnumSet<AlertType>? get() = podState.activeAlerts
+    override val activeAlerts: Set<AlertType>? get() = podState.activeAlerts
     override val minutesSinceActivation: Short? get() = podState.minutesSinceActivation
     override val sequenceNumberOfLastProgrammingCommand: Short? get() = podState.sequenceNumberOfLastProgrammingCommand
     override val lastStatusResponseReceived: Long? get() = podState.lastStatusResponseReceived
@@ -284,13 +300,6 @@ class PersistedO5PodStateManager @Inject constructor(
             )
         }
     }
-
-    override var alarmSynced: Boolean
-        get() = podState.alarmSynced
-        set(value) {
-            podState.alarmSynced = value
-            store()
-        }
 
     override val podActivatedAt: Long? get() = podState.podActivatedAt
     override val triggeredAlertTimes: Map<AlertType, Short>? get() = podState.triggeredAlertTimes
@@ -397,7 +406,7 @@ class PersistedO5PodStateManager @Inject constructor(
         deliveryStatus: DeliveryStatus,
         bolusPulsesRemaining: Short,
         reservoirPulsesRemaining: Short,
-        activeAlerts: EnumSet<AlertType>,
+        activeAlerts: Set<AlertType>,
         minutesSinceActivation: Short,
         sequenceNumberOfLastProgrammingCommand: Short,
         now: Long
@@ -508,19 +517,41 @@ class PersistedO5PodStateManager @Inject constructor(
     private fun store() {
         try {
             val cleanPodState = podState.copy(ltk = null)
-            logger.debug(LTag.PUMPCOMM, "Storing O5 Pod state: ${gson.toJson(cleanPodState)}")
+            logger.debug(LTag.PUMPCOMM, "Storing O5 Pod state: ${podStateJson.encodeToString(PodState.serializer(), cleanPodState)}")
 
-            val serialized = gson.toJson(podState)
-            preferences.put(O5StringNonPreferenceKey.PodState, serialized)
+            val serialized = podStateJson.encodeToString(PodState.serializer(), podState)
+            // In one step with the check in reloadIfChangedOutside, which must not see the new text in storage
+            // before it is known here as our own.
+            synchronized(this) {
+                lastStored = serialized
+                preferences.put(O5StringNonPreferenceKey.PodState, serialized)
+            }
         } catch (ex: Exception) {
             logger.error(LTag.PUMPCOMM, "Failed to store O5 Pod state", ex)
         }
     }
 
+    override fun onStop() {
+        synchronized(this) {
+            // Not when the stored state is somebody else's by now: that one is the state to keep.
+            if (_podState != null && preferences.getIfExists(O5StringNonPreferenceKey.PodState) == lastStored) store()
+            _podState = null
+        }
+    }
+
+    override fun reloadIfChangedOutside(): Boolean = synchronized(this) {
+        if (_podState == null || preferences.getIfExists(O5StringNonPreferenceKey.PodState) == lastStored) return false
+        logger.info(LTag.PUMPCOMM, "O5 Pod state was written from outside, loading it again")
+        _podState = null
+        true
+    }
+
     private fun load(): PodState {
-        if (preferences.getIfExists(O5StringNonPreferenceKey.PodState) != null) {
+        val stored = preferences.getIfExists(O5StringNonPreferenceKey.PodState)
+        lastStored = stored
+        if (stored != null) {
             try {
-                return gson.fromJson(preferences.get(O5StringNonPreferenceKey.PodState), PodState::class.java)
+                return podStateJson.decodeFromString(PodState.serializer(), stored)
             } catch (ex: Exception) {
                 logger.error(LTag.PUMPCOMM, "Failed to deserialize O5 Pod state", ex)
             }
@@ -529,6 +560,7 @@ class PersistedO5PodStateManager @Inject constructor(
     }
 
     /** Internal (rather than private) to allow unit testing within this module. */
+    @Serializable
     internal data class PodState(
         var bluetoothConnectionState: O5PodStateManager.BluetoothConnectionState =
             O5PodStateManager.BluetoothConnectionState.DISCONNECTED,
@@ -546,10 +578,11 @@ class PersistedO5PodStateManager @Inject constructor(
         var firstPrimeBolusVolume: Short? = null,
         var secondPrimeBolusVolume: Short? = null,
         var podLifeInHours: Short? = null,
-        var basalProgram: BasalProgram? = null,
+        @Serializable(with = BasalProgramOrNull::class) var basalProgram: BasalProgram? = null,
         var timeZone: String? = null, // TimeZone ID (e.g. "Europe/Amsterdam")
         var timeZoneOffset: Int? = null,
         var timeZoneUpdated: Long? = null,
+        var timeChangeInProgress: Boolean = false,
         var deliverySuspended: Boolean = false,
         var lastBolusStartTime: Long? = null,
         var lastBolusRequestedUnits: Double? = null,
@@ -557,17 +590,17 @@ class PersistedO5PodStateManager @Inject constructor(
         var activeTempBasalStartTime: Long? = null,
         var activeTempBasalRate: Double? = null,
         var activeTempBasalDurationMinutes: Short? = null,
-        var pendingDoseCommand: O5PodStateManager.PendingDoseCommand? = null,
+        @Serializable(with = PendingDoseCommandOrNull::class) var pendingDoseCommand: O5PodStateManager.PendingDoseCommand? = null,
         var podStatus: PodStatus? = null,
         var deliveryStatus: DeliveryStatus? = null,
-        var firmwareVersion: SoftwareVersion? = null,
-        var bleVersion: SoftwareVersion? = null,
+        @Serializable(with = SoftwareVersionOrNull::class) var firmwareVersion: SoftwareVersion? = null,
+        @Serializable(with = SoftwareVersionOrNull::class) var bleVersion: SoftwareVersion? = null,
         var lotNumber: Long? = null,
         var podSequenceNumber: Long? = null,
         var totalPulsesDelivered: Short? = null,
         var bolusPulsesRemaining: Short? = null,
         var reservoirPulsesRemaining: Short? = null,
-        var activeAlerts: EnumSet<AlertType>? = null,
+        @Serializable(with = AlertSetOrNull::class) var activeAlerts: Set<AlertType>? = null,
         var minutesSinceActivation: Short? = null,
         var sequenceNumberOfLastProgrammingCommand: Short? = null,
         var lastStatusResponseReceived: Long? = null,
@@ -577,14 +610,29 @@ class PersistedO5PodStateManager @Inject constructor(
         var occlusionAlarm: Boolean? = null,
         var podStatusWhenAlarmOccurred: PodStatus? = null,
         var rssi: Short? = null,
-        var alarmSynced: Boolean = false,
         var podActivatedAt: Long? = null,
-        var triggeredAlertTimes: Map<AlertType, Short>? = null,
+        @Serializable(with = TriggeredAlertTimesOrNull::class) var triggeredAlertTimes: Map<AlertType, Short>? = null,
         var suspendAlertsEnabled: Boolean = true,
-        var syncedAlertSettings: O5PodStateManager.SyncedAlertSettings? = null,
+        @Serializable(with = SyncedAlertSettingsOrNull::class) var syncedAlertSettings: O5PodStateManager.SyncedAlertSettings? = null,
         var basalExpected: Double? = null,
         var lastBasalCorrectionTime: Long? = null,
         var basalCorrectionInProgress: Boolean = false,
         var cumulativeBolusPulsesDelivered: Short? = null
-    ) : Serializable
+    )
 }
+
+/**
+ * A command that an older build saved has no `bolusCancelRequested`. It is read as null, "not known", as Gson read it: the
+ * default `false` would say "not cancelled", and `isStopLastOnPod` would then not count a stop that was sent.
+ */
+internal object PendingDoseCommandStored : JsonTransformingSerializer<O5PodStateManager.PendingDoseCommand>(O5PodStateManager.PendingDoseCommand.serializer()) {
+
+    override fun transformDeserialize(element: JsonElement): JsonElement =
+        if (element is JsonObject && "bolusCancelRequested" !in element) JsonObject(element + ("bolusCancelRequested" to JsonNull)) else element
+}
+
+internal object PendingDoseCommandOrNull : OrNullSerializer<O5PodStateManager.PendingDoseCommand>(PendingDoseCommandStored)
+internal object SyncedAlertSettingsOrNull : OrNullSerializer<O5PodStateManager.SyncedAlertSettings>(O5PodStateManager.SyncedAlertSettings.serializer())
+
+/** A map with an alert name that this build does not know is read as no map. */
+internal object TriggeredAlertTimesOrNull : OrNullSerializer<Map<AlertType, Short>>(MapSerializer(AlertType.serializer(), Short.serializer()))

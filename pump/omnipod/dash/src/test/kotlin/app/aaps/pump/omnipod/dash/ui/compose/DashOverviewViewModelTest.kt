@@ -14,6 +14,7 @@ import app.aaps.core.interfaces.rx.events.EventQueueChanged
 import app.aaps.core.interfaces.ui.UiInteraction
 import app.aaps.core.interfaces.utils.DateUtil
 import app.aaps.core.keys.interfaces.Preferences
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.StatusLevel
 import app.aaps.core.ui.compose.pump.PumpInfoRow
 import app.aaps.pump.omnipod.common.EventOmnipodDashPumpValuesChanged
@@ -84,6 +85,7 @@ internal class DashOverviewViewModelTest {
 
         // Every info-row / action label goes through rh.gs(Int); unstubbed returns null -> non-null String NPE.
         whenever(rh.gs(any<Int>())).thenReturn("label")
+        whenever(rh.gs(any<TextRef>())).thenReturn("label")
     }
 
     @AfterEach
@@ -134,6 +136,7 @@ internal class DashOverviewViewModelTest {
         whenever(podStateManager.bluetoothAddress).thenReturn("00:11:22:33:44:55")
         // From SET_UNIQUE_ID on, the info rows also format values (firmware, durations, reservoir).
         whenever(rh.gs(any<Int>(), anyVararg<Any>())).thenReturn("value")
+        whenever(rh.gs(any<TextRef>(), anyVararg<Any>())).thenReturn("value")
         whenever(ch.insulinAmountString(any())).thenReturn("50 U")
         whenever(rh.gs(CommonR.string.omnipod_common_pod_management_button_deactivate_pod)).thenReturn("Deactivate pod")
 
@@ -159,7 +162,7 @@ internal class DashOverviewViewModelTest {
         // 50% success over >50 attempts -> connPct(50) < 70 && attempts > 50 -> CRITICAL.
         whenever(podStateManager.connectionSuccessRatio()).thenReturn(0.5f)
         whenever(podStateManager.successfulConnectionAttemptsAfterRetries).thenReturn(60)
-        whenever(rh.gs(R.string.omnipod_dash_overview_bluetooth_connection_quality)).thenReturn("BT quality")
+        whenever(rh.gs(CommonR.string.omnipod_common_overview_bluetooth_connection_quality)).thenReturn("BT quality")
 
         val state = createViewModel().uiState.value
 

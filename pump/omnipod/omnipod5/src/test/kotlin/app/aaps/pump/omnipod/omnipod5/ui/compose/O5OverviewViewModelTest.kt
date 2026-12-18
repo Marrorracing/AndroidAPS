@@ -9,13 +9,18 @@ import app.aaps.core.interfaces.rx.bus.RxBus
 import app.aaps.core.interfaces.rx.events.EventPumpStatusChanged
 import app.aaps.core.interfaces.rx.events.EventQueueChanged
 import app.aaps.core.interfaces.utils.DateUtil
+import app.aaps.core.keys.interfaces.TextRef
 import app.aaps.core.ui.compose.StatusLevel
 import app.aaps.core.ui.compose.pump.PumpInfoRow
+import app.aaps.pump.omnipod.common.OmnipodCommonStrings
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.ActivationProgress
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.AlarmType
+import app.aaps.pump.omnipod.common.bledriver.pod.definition.PdmFaultCategory
 import app.aaps.pump.omnipod.common.bledriver.pod.definition.PodStatus
 import app.aaps.pump.omnipod.common.queue.command.CommandResumeDelivery
 import app.aaps.pump.omnipod.omnipod5.R
+import app.aaps.pump.omnipod.omnipod5.O5PumpPlugin
+import org.mockito.kotlin.mock
 import app.aaps.pump.omnipod.omnipod5.bledriver.pod.state.O5PodStateManager
 import com.google.common.truth.Truth.assertThat
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +72,8 @@ internal class O5OverviewViewModelTest {
 
         whenever(rh.gs(any<Int>())).thenReturn("label")
         whenever(rh.gs(any<Int>(), any(), any())).thenReturn("label")
+        whenever(rh.gs(any<TextRef>())).thenReturn("label")
+        whenever(rh.gs(any<TextRef>(), any(), any())).thenReturn("label")
         whenever(dateUtil.dateAndTimeString(any())).thenReturn("date")
         whenever(ch.insulinAmountString(any())).thenReturn("0 U")
     }
@@ -76,43 +83,30 @@ internal class O5OverviewViewModelTest {
         Dispatchers.resetMain()
     }
 
-    private fun createViewModel() = O5OverviewViewModel(rh, podStateManager, commandQueue, rxBus, dateUtil, config, ch)
+    private fun createViewModel() = O5OverviewViewModel(rh, mock<O5PumpPlugin>(), podStateManager, commandQueue, rxBus, dateUtil, config, ch)
 
     @ParameterizedTest
     @CsvSource(
-        "ALARM_EMPTY_RESERVOIR, reservoir_empty",
-        "ALARM_ALERT0, auto_off",
-        "ALARM_PUMP_EXPIRED, pod_expired",
-        "ALARM_OCCLUDED, occluded",
-        "ALARM_SYNC_WITHOUT_CLOSED_LOOP, pod_error"
+        "ALARM_EMPTY_RESERVOIR, RESERVOIR_EMPTY",
+        "ALARM_ALERT0, AUTO_OFF",
+        "ALARM_PUMP_EXPIRED, POD_EXPIRED",
+        "ALARM_OCCLUDED, OCCLUDED",
+        "ALARM_SYNC_WITHOUT_CLOSED_LOOP, POD_ERROR"
     )
-    fun faultCategory_showsPdmText_andOnlyExpectedCategoriesShowReference(alarm: AlarmType, resourceSuffix: String) {
+    fun faultCategory_showsTheWordsOfTheOmnipod5App(alarm: AlarmType, category: PdmFaultCategory) {
         val ref = "19-00006-02251-152"
-        val templateRes = when (resourceSuffix) {
-            "reservoir_empty" -> R.string.omnipod_o5_pdm_notification_reservoir_empty
-            "auto_off"        -> R.string.omnipod_o5_pdm_notification_auto_off
-            "pod_expired"     -> R.string.omnipod_o5_pdm_notification_pod_expired
-            "occluded"        -> R.string.omnipod_o5_pdm_notification_occluded
-            "pod_error"       -> R.string.omnipod_o5_pdm_notification_pod_error
-            else              -> error("unexpected resourceSuffix $resourceSuffix")
-        }
         whenever(podStateManager.activationProgress).thenReturn(ActivationProgress.COMPLETED)
         whenever(podStateManager.alarmType).thenReturn(alarm)
         whenever(podStateManager.pdmRef).thenReturn(ref)
         whenever(rh.gs(any<Int>())).thenAnswer { invocation ->
             if (invocation.getArgument<Int>(0) == CommonR.string.omnipod_common_pdm_notification_label) "PDM Notification" else "label"
         }
-        whenever(rh.gs(templateRes)).thenReturn("templated $resourceSuffix")
-        whenever(rh.gs(CommonR.string.omnipod_common_pdm_ref, ref)).thenReturn("Ref: $ref")
+        whenever(rh.gs(any<TextRef>())).thenAnswer { it.getArgument<TextRef>(0).toString() }
+        whenever(rh.gs(eq(CommonR.string.omnipod_common_pdm_notification_format), any(), any())).thenAnswer { "${it.arguments[1]}|${it.arguments[2]}" }
 
         val row = createViewModel().uiState.value.infoRows.filterIsInstance<PumpInfoRow>().single { it.label == "PDM Notification" }
 
-        val expected = if (resourceSuffix == "pod_expired" || resourceSuffix == "pod_error") {
-            "templated $resourceSuffix\n\nRef: $ref"
-        } else {
-            "templated $resourceSuffix"
-        }
-        assertThat(row.value).isEqualTo(expected)
+        assertThat(row.value).isEqualTo("${O5PodFaultTexts.title(category)}|${O5PodFaultTexts.text(category, ref)}")
     }
 
     @ParameterizedTest
@@ -137,7 +131,7 @@ internal class O5OverviewViewModelTest {
         whenever(rh.gs(CoreUiR.string.errors)).thenReturn("Errors")
         whenever(rh.gs(CommonR.string.omnipod_common_pod_status_pod_fault_description, 152, alarm.toString())).thenReturn("Pod Fault: 152 $alarm")
         whenever(rh.gs(CommonR.string.omnipod_common_moments_ago)).thenReturn("moments ago")
-        whenever(rh.gs(CommonR.string.omnipod_common_pod_fault_time_label)).thenReturn("Fault Occurred")
+        whenever(rh.gs(R.string.omnipod_5_pod_fault_time_label)).thenReturn("Fault Occurred")
         whenever(rh.gs(CommonR.string.omnipod_common_two_strings_concatenated_by_colon, "Fault Occurred", "moments ago")).thenReturn("Fault Occurred: moments ago")
 
         val row = createViewModel().uiState.value.infoRows.filterIsInstance<PumpInfoRow>().single { it.label == "Errors" }
@@ -180,8 +174,8 @@ internal class O5OverviewViewModelTest {
         whenever(podStateManager.podLifeInHours).thenReturn(16.toShort())
         whenever(podStateManager.minutesSinceActivation).thenReturn(0.toShort())
         whenever(podStateManager.lastStatusResponseReceived).thenReturn(System.currentTimeMillis())
-        whenever(rh.gs(CommonR.string.omnipod_common_overview_pod_expiry_date)).thenReturn("Pod expires")
-        whenever(rh.gs(CommonR.string.omnipod_common_overview_pod_hard_end_date)).thenReturn("Pod hard end")
+        whenever(rh.gs(OmnipodCommonStrings.omnipod_common_overview_pod_expiry_date)).thenReturn("Pod expires")
+        whenever(rh.gs(OmnipodCommonStrings.omnipod_common_overview_pod_hard_end_date)).thenReturn("Pod hard end")
         whenever(dateUtil.dateAndTimeString(any())).thenAnswer { invocation -> invocation.getArgument<Long>(0).toString() }
 
         val rows = createViewModel().uiState.value.infoRows.filterIsInstance<PumpInfoRow>()

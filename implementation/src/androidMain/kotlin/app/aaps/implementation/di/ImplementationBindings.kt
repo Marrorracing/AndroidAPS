@@ -1,5 +1,8 @@
 package app.aaps.implementation.di
 
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothManager
+import android.content.Context
 import app.aaps.core.interfaces.di.ApplicationScope
 import app.aaps.core.interfaces.insulin.ConcentrationHelper
 import app.aaps.core.interfaces.logging.AAPSLogger
@@ -24,9 +27,10 @@ import kotlinx.coroutines.CoroutineScope
 object ImplementationBindings {
 
     /**
-     * [BolusProgressData] is a plain class rather than an `@Inject constructor` one, because
-     * `javax.inject` cannot be used from code that is meant to reach commonMain. Providing it here
-     * keeps the graph identical: same singleton scope, same application-scoped CoroutineScope.
+     * [BolusProgressData] is a plain class rather than an `@Inject` one. That was needed while the DI
+     * annotations were javax, which commonMain cannot use; Metro's can, so it could now be annotated
+     * instead. Providing it here gives the same graph: one instance, the application-scoped
+     * CoroutineScope.
      */
     @Provides
     @SingleIn(AppScope::class)
@@ -54,4 +58,12 @@ object ImplementationBindings {
         rxBus: RxBus,
         @ApplicationScope appScope: CoroutineScope
     ): NotificationManager = CommonNotificationManager(aapsLogger, rh, platform, rxBus, appScope)
+
+    /**
+     * The phone's Bluetooth adapter, null on a phone without Bluetooth. For the drivers that use it directly
+     * rather than through `BleCentral` (`AndroidBleCentral` is the phone's central, in this module too).
+     */
+    @Provides
+    fun bluetoothAdapter(context: Context): BluetoothAdapter? =
+        (context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager?)?.adapter
 }

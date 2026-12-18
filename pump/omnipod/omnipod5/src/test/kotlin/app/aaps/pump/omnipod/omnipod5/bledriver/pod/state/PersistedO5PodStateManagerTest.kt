@@ -35,7 +35,7 @@ import org.mockito.kotlin.whenever
 import java.nio.ByteBuffer
 
 /**
- * Gson+[Preferences] persistence round-trip for [PersistedO5PodStateManager], with a
+ * JSON + [Preferences] persistence round-trip for [PersistedO5PodStateManager], with a
  * particular focus on [BasalProgram] - it has a custom `segments` property getter
  * (`Collections.unmodifiableList` wrapper), and no other class in this file's persisted
  * state had needed to serialize something with a custom getter before, so this is the
@@ -43,7 +43,7 @@ import java.nio.ByteBuffer
  *
  * [Preferences] is backed here by a single in-memory [String] var rather than individual
  * stubbed return values, so `store()` followed by a fresh manager's `load()` exercises the
- * real Gson serialize/deserialize round trip, not just mock plumbing.
+ * real JSON write and read round trip, not just mock plumbing.
  */
 class PersistedO5PodStateManagerTest : TestBase() {
 
@@ -78,7 +78,7 @@ class PersistedO5PodStateManagerTest : TestBase() {
     }
 
     @Test
-    fun `basalProgram round-trips through Gson via a fresh manager instance`() {
+    fun `basalProgram round-trips through the saved JSON via a fresh manager instance`() {
         val program = BasalProgram(
             listOf(
                 BasalProgram.Segment(0, 24, 100),
@@ -163,13 +163,14 @@ class PersistedO5PodStateManagerTest : TestBase() {
         val restarted = newManager()
         assertThat(restarted.pendingDoseCommand!!.confirmedByStatus).isTrue()
         restarted.pendingDoseCommand = restarted.pendingDoseCommand!!.copy(
-            bolusCancelRequested = true, bolusCancelSequenceNumber = 6, bolusCancelHistoryId = 8L
+            bolusCancelRequested = true, bolusCancelSequenceNumbers = listOf(6, 7), bolusCancelHistoryId = 8L
         )
         restarted.updateFromDefaultStatusResponse(DefaultStatusResponse(hexToBytes("1D1800A03000000463E8")))
         val afterCancel = newManager()
         assertThat(afterCancel.pendingDoseCommand!!.confirmedByStatus).isTrue()
         assertThat(afterCancel.pendingDoseCommand!!.bolusCancelRequested).isTrue()
-        assertThat(afterCancel.pendingDoseCommand!!.bolusCancelSequenceNumber).isEqualTo(6.toShort())
+        assertThat(afterCancel.pendingDoseCommand!!.bolusCancelSequenceNumbers).containsExactly(6.toShort(), 7.toShort()).inOrder()
+        assertThat(afterCancel.pendingDoseCommand!!.isStopLastOnPod(6)).isTrue()
         assertThat(afterCancel.pendingDoseCommand!!.bolusCancelHistoryId).isEqualTo(8L)
     }
 
@@ -626,7 +627,7 @@ class PersistedO5PodStateManagerTest : TestBase() {
     }
 
     @Test
-    fun `updateFromTriggeredAlertsResponse persists the AlertType-to-Short map through Gson`() {
+    fun `updateFromTriggeredAlertsResponse persists the AlertType-to-Short map in the saved JSON`() {
         val bytes = byteArrayOf(
             0x02, 0x13, 0x01,
             0x00, 0x00,
@@ -661,5 +662,63 @@ class PersistedO5PodStateManagerTest : TestBase() {
 
         assertThat(manager.activationProgress).isEqualTo(ActivationProgress.NOT_STARTED)
         assertThat(manager.ltk).isNull()
+    }
+
+    // A driver that stops drops its copy, and a stored state that something else wrote is loaded again.
+
+    @Test
+    fun `after a stop the state is read from storage again`() {
+        val manager = newManager()
+        manager.bluetoothAddress = "AA:AA"
+        manager.onStop()
+        // Somebody else writes the stored state while the driver is stopped.
+        backingStore = backingStore!!.replace("AA:AA", "BB:BB")
+
+        assertThat(manager.bluetoothAddress).isEqualTo("BB:BB")
+    }
+
+    @Test
+    fun `a stop loses nothing that was set before`() {
+        val manager = newManager()
+        manager.successfulConnections = 3
+        manager.bluetoothAddress = "AA:AA"
+
+        manager.onStop()
+
+        assertThat(manager.successfulConnections).isEqualTo(3)
+        assertThat(manager.bluetoothAddress).isEqualTo("AA:AA")
+    }
+
+    @Test
+    fun `a stop does not write over a stored state from outside`() {
+        val manager = newManager()
+        manager.bluetoothAddress = "AA:AA"
+        backingStore = backingStore!!.replace("AA:AA", "BB:BB")
+
+        manager.onStop()
+
+        assertThat(manager.bluetoothAddress).isEqualTo("BB:BB")
+    }
+
+    @Test
+    fun `its own writes are not taken for a write from outside`() {
+        val manager = newManager()
+        manager.bluetoothAddress = "AA:AA"
+        manager.bluetoothAddress = "CC:CC"
+
+        assertThat(manager.reloadIfChangedOutside()).isFalse()
+        assertThat(manager.bluetoothAddress).isEqualTo("CC:CC")
+    }
+
+    @Test
+    fun `a stored state written from outside is loaded again`() {
+        val manager = newManager()
+        manager.bluetoothAddress = "AA:AA"
+        backingStore = backingStore!!.replace("AA:AA", "BB:BB")
+
+        assertThat(manager.reloadIfChangedOutside()).isTrue()
+        assertThat(manager.bluetoothAddress).isEqualTo("BB:BB")
+        // The new state is now the known one.
+        assertThat(manager.reloadIfChangedOutside()).isFalse()
     }
 }
